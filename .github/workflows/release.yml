@@ -75,9 +75,10 @@ jobs:
             sudo ldconfig
           fi
 
-      - name: Check, lint, test, and package archive
+      - name: Fetch Blood deps, check, lint, test, and package archive
         run: |
           set -eu
+          blood pkg fetch
           blood check
           blood lint
           blood test

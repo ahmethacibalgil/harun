@@ -50,6 +50,7 @@ curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v
 chmod +x fetch_or_build.sh
 ./fetch_or_build.sh --install
 
+blood pkg fetch
 blood build harun.main -o ~/.local/bin/harun
 harun --version
 ```

@@ -13,6 +13,7 @@ Use `harun` when a user pastes a browser DevTools **"Copy as cURL"** command (or
   curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.1.1/native/fetch_or_build.sh
   chmod +x fetch_or_build.sh
   ./fetch_or_build.sh --install
+  blood pkg fetch
   blood build harun.main -o ~/.local/bin/harun
   ```
 

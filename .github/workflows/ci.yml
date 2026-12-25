@@ -63,9 +63,10 @@ jobs:
           fi
           rm -rf "$tmp"
 
-      - name: Check, lint, test, build, and CLI smoke tests
+      - name: Fetch Blood deps, check, lint, test, build, and CLI smoke tests
         run: |
           set -eu
+          blood pkg fetch
           blood check
           blood lint
           blood test
