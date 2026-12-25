@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  TLS_CLIENT_REF: "4b5ffb002112057b4e4a23a767c3caa001cf3061"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            host: macos-arm64
+            lib_name: libtls-client.dylib
+          - os: ubuntu-24.04
+            host: linux-x86_64
+            lib_name: libtls-client.so
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package.blood version
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          expected_ver="${tag#v}"
+          manifest_ver="$(grep -E '^[[:space:]]*version:[[:space:]]*"' package.blood | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "$expected_ver" != "$manifest_ver" ]; then
+            echo "Tag ${tag} does not match package.blood version ${manifest_ver}" >&2
+            exit 1
+          fi
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-${{ matrix.host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.local/blood"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --tlsv1.2 "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL --proto '=https' --tlsv1.2 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          rm -rf "$tmp"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Fetch libtls-client
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/native"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/${TLS_CLIENT_REF}/native/fetch_or_build.sh" \
+            -o "$RUNNER_TEMP/native/fetch_or_build.sh"
+          chmod +x "$RUNNER_TEMP/native/fetch_or_build.sh"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            "$RUNNER_TEMP/native/fetch_or_build.sh" --install
+          else
+            "$RUNNER_TEMP/native/fetch_or_build.sh"
+            sudo install -m 0755 "$RUNNER_TEMP/native/libtls-client.so" /usr/local/lib/libtls-client.so
+            sudo ldconfig
+          fi
+
+      - name: Check, lint, test, and package archive
+        run: |
+          set -eu
+          blood check
+          blood lint
+          blood test
+
+          tag="${GITHUB_REF_NAME}"
+          stage="dist/harun-${tag}-${{ matrix.host }}"
+          mkdir -p "$stage"
+          blood build harun.main -o "$stage/harun"
+          cp -p "$RUNNER_TEMP/native/${{ matrix.lib_name }}" "$stage/${{ matrix.lib_name }}"
+          cp -p README.md AGENTS.md LICENSE "$stage/"
+
+          # Smoke test staged bundle standalone.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            codesign --force --sign - "$stage/harun"
+            codesign --verify "$stage/harun"
+            codesign --verify "$stage/libtls-client.dylib"
+            otool -D "$stage/libtls-client.dylib" | grep -q "@rpath/libtls-client.dylib"
+            "$stage/harun" --version
+            printf "curl 'https://example.com' -H 'User-Agent: Mozilla/5.0 Firefox/148.0'\n" | "$stage/harun" --dry-run --json | grep -q '"firefox_148"'
+          else
+            LD_LIBRARY_PATH="$PWD/$stage" "$stage/harun" --version
+            printf "curl 'https://example.com' -H 'User-Agent: Mozilla/5.0 Firefox/148.0'\n" | LD_LIBRARY_PATH="$PWD/$stage" "$stage/harun" --dry-run --json | grep -q '"firefox_148"'
+          fi
+
+          (
+            cd dist
+            tar -czf "harun-${tag}-${{ matrix.host }}.tar.gz" "harun-${tag}-${{ matrix.host }}"
+          )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harun-${{ matrix.host }}
+          path: dist/harun-*.tar.gz
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          cd dist
+          sha256sum harun-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" harun-*.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" harun-*.tar.gz SHA256SUMS.txt \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

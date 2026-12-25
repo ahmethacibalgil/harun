@@ -1,0 +1,8 @@
+curl 'https://httpbin.org/post' \
+  -H 'accept: application/json' \
+  -H 'authorization: Bearer demo_expired_token' \
+  -H 'content-type: application/json' \
+  -H 'cookie: session_id=abc123; theme=dark' \
+  -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36' \
+  --data-raw '{"source":"devtools","replay":true}' \
+  --compressed

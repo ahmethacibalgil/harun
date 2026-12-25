@@ -1,0 +1,10 @@
+target/
+.blood/
+dist/
+*.lock.tmp
+.DS_Store
+harun
+libtls-client.dylib
+libtls-client.so
+libtls-client.dll
+fetch_or_build.sh

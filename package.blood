@@ -1,0 +1,25 @@
+Package {
+    name: "harun"
+    version: "0.1.0"
+    entry: "harun.main"
+    src: "."
+    caps: [.Random, .Stdio, .Fs, .Env]
+    test_caps: [.Random, .Stdio, .Fs, .Env]
+    deps: [
+        Dep {
+            name: "tls_client"
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-tls-client.git", tag: "v0.1.1", path: "core" }
+            caps: [.Random]
+        }
+        Dep {
+            name: "tls_client.native"
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-tls-client.git", tag: "v0.1.1", path: "native" }
+            allow_ffi: true
+            caps: [.Random]
+        }
+    ]
+    batches: [
+        Batch { name: "harun", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

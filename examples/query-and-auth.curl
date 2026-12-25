@@ -1,0 +1,5 @@
+curl -G 'https://httpbin.org/get' \
+  -u 'alice:s3cr3t' \
+  --data-urlencode 'q=blood tls client' \
+  --data-urlencode 'filter=a&b' \
+  -H 'accept: application/json'

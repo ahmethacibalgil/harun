@@ -1,0 +1,7 @@
+curl 'https://tls.peet.ws/api/all' \
+  -H 'sec-ch-ua: "Chromium";v="133", "Google Chrome";v="133", "Not?A_Brand";v="99"' \
+  -H 'sec-ch-ua-mobile: ?0' \
+  -H 'sec-ch-ua-platform: "macOS"' \
+  -H 'accept: application/json' \
+  -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36' \
+  --compressed

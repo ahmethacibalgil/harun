@@ -1,0 +1,752 @@
+/// Pure-Blood parser for DevTools "Copy as cURL" (POSIX/bash) commands.
+namespace harun
+
+@derive(std.Eq, std.Show)
+pub struct ParseError {
+    pub message: str,
+}
+
+pub struct ParsedCurl {
+    pub method: tls_client.Method,
+    pub method_explicit: bool,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub header_order: Vec<str>,
+    pub cookie_header: Option<str>,
+    pub cookies: Vec<(str, str)>,
+    pub body: Option<str>,
+    pub data_as_query: bool,
+    pub basic_auth: Option<(str, str)>,
+    pub proxy: Option<str>,
+    pub follow_redirects: bool,
+    pub insecure: bool,
+    pub force_http1: bool,
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn bytes_to_str(buf: std.bytes.Bytes) -> str fails { ParseError } {
+    try {
+        std.text.from_utf8_slice(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => fail ParseError { message: "cURL input contains invalid UTF-8" }
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_escape(input: str, start: u64, digits: u64) -> (Option<u32>, u64) {
+    let val: u32 = 0
+    let count: u64 = 0
+    let pos = start
+    while count < digits && pos < input.len() {
+        match hex_val(input.byte(pos)) {
+            .Some(d) => {
+                val = (val << 4) | d.to_u32()
+                pos = pos + 1
+                count = count + 1
+            }
+            .None => { break () }
+        }
+    }
+    if count == 0 { (.None, start) } else { (.Some(val), pos) }
+}
+
+priv fn push_unicode_scalar(mut buf: std.bytes.Bytes, v: u32) fails { ParseError } {
+    if (v >= 0xD800u32 && v <= 0xDFFFu32) || v > 0x10FFFFu32 {
+        fail ParseError { message: "invalid Unicode escape scalar in ANSI-C quote" }
+    }
+    if v <= 0x7Fu32 {
+        buf.push_byte(v.to_u8())
+    } else if v <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (v >> 6)).to_u8())
+        buf.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else if v <= 0xFFFFu32 {
+        buf.push_byte((0xE0u32 | (v >> 12)).to_u8())
+        buf.push_byte((0x80u32 | ((v >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (v >> 18)).to_u8())
+        buf.push_byte((0x80u32 | ((v >> 12) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((v >> 6) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (v & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Tokenizes a POSIX shell / DevTools cURL command line.
+/// Handles line continuations (`\\\n`), `'...'`, `"..."`, `$'...'`, and backslash escapes.
+pub fn tokenize_curl(input: str) -> Vec<str> fails { ParseError } {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    let n = input.len()
+
+    while i < n {
+        while i < n {
+            let b = input.byte(i)
+            if is_space(b) {
+                i = i + 1
+            } else if b == '\\' && i + 1 < n && input.byte(i + 1) == '\n' {
+                i = i + 2
+            } else if b == '\\' && i + 2 < n && input.byte(i + 1) == '\r' && input.byte(i + 2) == '\n' {
+                i = i + 3
+            } else {
+                break ()
+            }
+        }
+        if i >= n { break () }
+
+        let buf = std.bytes.Bytes.new()
+        let has_content = false
+        while i < n {
+            let b = input.byte(i)
+            if is_space(b) {
+                break ()
+            }
+            if b == '\\' {
+                if i + 1 < n && input.byte(i + 1) == '\n' {
+                    i = i + 2
+                    continue
+                }
+                if i + 2 < n && input.byte(i + 1) == '\r' && input.byte(i + 2) == '\n' {
+                    i = i + 3
+                    continue
+                }
+                if i + 1 < n {
+                    buf.push_byte(input.byte(i + 1))
+                    has_content = true
+                    i = i + 2
+                    continue
+                }
+                i = i + 1
+                continue
+            }
+            if b == '\'' {
+                has_content = true
+                i = i + 1
+                let closed = false
+                while i < n {
+                    let c = input.byte(i)
+                    i = i + 1
+                    if c == '\'' {
+                        closed = true
+                        break ()
+                    }
+                    buf.push_byte(c)
+                }
+                if !closed {
+                    fail ParseError { message: "unterminated single quote in cURL command" }
+                }
+                continue
+            }
+            if b == '$' && i + 1 < n && input.byte(i + 1) == '\'' {
+                has_content = true
+                i = i + 2
+                let closed = false
+                while i < n {
+                    let c = input.byte(i)
+                    i = i + 1
+                    if c == '\'' {
+                        closed = true
+                        break ()
+                    }
+                    if c == '\\' && i < n {
+                        let e = input.byte(i)
+                        i = i + 1
+                        match e {
+                            'a' => buf.push_byte(7u8)
+                            'b' => buf.push_byte(8u8)
+                            'e' | 'E' => buf.push_byte(27u8)
+                            'f' => buf.push_byte(12u8)
+                            'n' => buf.push_byte('\n')
+                            'r' => buf.push_byte('\r')
+                            't' => buf.push_byte('\t')
+                            'v' => buf.push_byte(11u8)
+                            '\\' => buf.push_byte('\\')
+                            '\'' => buf.push_byte('\'')
+                            '"' => buf.push_byte('"')
+                            'x' => {
+                                let (hv, next_i) = parse_hex_escape(input, i, 2)
+                                match hv {
+                                    .Some(v) => {
+                                        buf.push_byte((v & 0xFFu32).to_u8())
+                                        i = next_i
+                                    }
+                                    .None => {
+                                        buf.push_byte('\\')
+                                        buf.push_byte('x')
+                                    }
+                                }
+                            }
+                            'u' => {
+                                let (hv, next_i) = parse_hex_escape(input, i, 4)
+                                match hv {
+                                    .Some(v) => {
+                                        push_unicode_scalar(mut buf, v)?
+                                        i = next_i
+                                    }
+                                    .None => {
+                                        buf.push_byte('\\')
+                                        buf.push_byte('u')
+                                    }
+                                }
+                            }
+                            'U' => {
+                                let (hv, next_i) = parse_hex_escape(input, i, 8)
+                                match hv {
+                                    .Some(v) => {
+                                        push_unicode_scalar(mut buf, v)?
+                                        i = next_i
+                                    }
+                                    .None => {
+                                        buf.push_byte('\\')
+                                        buf.push_byte('U')
+                                    }
+                                }
+                            }
+                            _ => {
+                                buf.push_byte(e)
+                            }
+                        }
+                    } else {
+                        buf.push_byte(c)
+                    }
+                }
+                if !closed {
+                    fail ParseError { message: "unterminated ANSI-C quote ($'...') in cURL command" }
+                }
+                continue
+            }
+            if b == '"' {
+                has_content = true
+                i = i + 1
+                let closed = false
+                while i < n {
+                    let c = input.byte(i)
+                    i = i + 1
+                    if c == '"' {
+                        closed = true
+                        break ()
+                    }
+                    if c == '\\' && i < n {
+                        let e = input.byte(i)
+                        if e == '"' || e == '\\' || e == '$' || e == '`' {
+                            buf.push_byte(e)
+                            i = i + 1
+                        } else if e == '\n' {
+                            i = i + 1
+                        } else {
+                            buf.push_byte('\\')
+                            buf.push_byte(e)
+                            i = i + 1
+                        }
+                    } else {
+                        buf.push_byte(c)
+                    }
+                }
+                if !closed {
+                    fail ParseError { message: "unterminated double quote in cURL command" }
+                }
+                continue
+            }
+            buf.push_byte(b)
+            has_content = true
+            i = i + 1
+        }
+
+        if has_content {
+            tokens.push(bytes_to_str(buf)?)
+        }
+    }
+    tokens
+}
+
+priv fn trim_ascii(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_space(s.byte(start)) {
+        start = start + 1
+    }
+    while end > start && is_space(s.byte(end - 1)) {
+        end = end - 1
+    }
+    s[start..end].clone()
+}
+
+priv fn parse_method(raw: str) -> tls_client.Method fails { ParseError } {
+    match ascii_lower(raw) {
+        "get" => .Get
+        "post" => .Post
+        "put" => .Put
+        "patch" => .Patch
+        "delete" => .Delete
+        "head" => .Head
+        "options" => .Options
+        _ => fail ParseError { message: "unsupported HTTP method: $raw" }
+    }
+}
+
+priv fn split_once(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            let left = s[0..i].clone()
+            let right = s[i + 1..s.len()].clone()
+            return .Some((left, right))
+        }
+    }
+    .None
+}
+
+priv fn push_header_order_unique(mut order: Vec<str>, move lower_name: str) {
+    for i in 0..order.len() {
+        if order[i] == lower_name {
+            return
+        }
+    }
+    order.push(move lower_name)
+}
+
+priv fn has_header_name_ci(headers: Vec<(str, str)>, name: str) -> bool {
+    for i in 0..headers.len() {
+        if std.text.eq_ignore_ascii_case(headers[i].0, name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_cookie_pairs(raw: str, mut out: Vec<(str, str)>) {
+    let start: u64 = 0
+    let n = raw.len()
+    while start <= n {
+        let end = start
+        while end < n && raw.byte(end) != ';' {
+            end = end + 1
+        }
+        let part = trim_ascii(raw[start..end])
+        if part.len() > 0 {
+            match split_once(part, '=') {
+                .Some((k, v)) => {
+                    let key = trim_ascii(k)
+                    if key.len() > 0 {
+                        out.push((key, trim_ascii(v)))
+                    }
+                }
+                .None => {}
+            }
+        }
+        if end == n { break () }
+        start = end + 1
+    }
+}
+
+/// Appends raw cookie string to `parsed.cookie_header` and records `"cookie"` in `header_order`
+/// at its exact browser position.
+priv fn append_cookie_header(mut parsed: ParsedCurl, raw_val: str) {
+    let val = trim_ascii(raw_val)
+    if val.is_empty() { return }
+    parse_cookie_pairs(val, mut parsed.cookies)
+    parsed.cookie_header = match parsed.cookie_header {
+        .Some(prev) => .Some("${prev}; ${val}")
+        .None => .Some(val)
+    }
+    push_header_order_unique(mut parsed.header_order, "cookie")
+}
+
+priv fn push_header(mut parsed: ParsedCurl, name_raw: str, value_raw: str) {
+    let name = trim_ascii(name_raw)
+    if name.len() == 0 { return }
+    let value = trim_ascii(value_raw)
+    let lower = ascii_lower(name)
+    if lower == "cookie" {
+        append_cookie_header(mut parsed, value)
+        return
+    }
+    // Track exact header order as sent by the browser (excluding HTTP/2 pseudo-headers).
+    if name.byte(0) == ':' { return }
+    let updated = for i in 0..parsed.headers.len() {
+        if std.text.eq_ignore_ascii_case(parsed.headers[i].0, name) {
+            parsed.headers[i] = (name.clone(), value.clone())
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        parsed.headers.push((move name, move value))
+    }
+    push_header_order_unique(mut parsed.header_order, move lower)
+}
+
+priv fn encode_data_urlencode(raw: str) -> str {
+    match split_once(raw, '=') {
+        .Some((k, v)) => {
+            let out: str = ""
+            if !k.is_empty() {
+                out.push(k)
+                out.push("=")
+            }
+            std.enc.push_percent(mut out, v, std.enc.PercentSet.Form)
+            out
+        }
+        .None => {
+            let out: str = ""
+            std.enc.push_percent(mut out, raw, std.enc.PercentSet.Form)
+            out
+        }
+    }
+}
+
+priv fn append_body_chunk(mut parsed: ParsedCurl, chunk: str, urlencoded: bool) fails { ParseError } {
+    if chunk.starts_with("@") && chunk.len() > 1 {
+        fail ParseError { message: "file body ('${chunk}') is not supported yet; inline the payload or pass it in the cURL command" }
+    }
+    let val = if urlencoded { encode_data_urlencode(chunk) } else { chunk.clone() }
+    parsed.body = match parsed.body {
+        .Some(prev) => .Some("${prev}&${val}")
+        .None => .Some(move val)
+    }
+    if !parsed.method_explicit && !parsed.data_as_query {
+        parsed.method = .Post
+    }
+}
+
+priv fn append_raw_query(url: str, raw_query: str) -> str {
+    if raw_query.is_empty() { return url.clone() }
+    let frag_pos = try { url.find("#")? } catch { NotFound { .. } => url.len() }
+    let head: view str = url[0..frag_pos]
+    let frag: view str = url[frag_pos..url.len()]
+    let out: str = head.to_owned()
+    if !head.contains("?") {
+        out.push("?")
+    } else if !head.ends_with("?") && !head.ends_with("&") {
+        out.push("&")
+    }
+    out.push(raw_query)
+    if frag.len() > 0 {
+        out.push(frag)
+    }
+    out
+}
+
+priv fn take_next(tokens: Vec<str>, mut idx: u64, flag: str) -> str fails { ParseError } {
+    if idx + 1 >= tokens.len() {
+        fail ParseError { message: "missing value for $flag" }
+    }
+    idx = idx + 1
+    tokens[idx].clone()
+}
+
+priv fn apply_header_line(mut parsed: ParsedCurl, line: str) {
+    match split_once(line, ':') {
+        .Some((k, v)) => push_header(mut parsed, k, v)
+        .None => {}
+    }
+}
+
+priv fn apply_cookie_flag(mut parsed: ParsedCurl, raw: str) fails { ParseError } {
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() { return }
+    if !trimmed.contains("=") {
+        fail ParseError { message: "cookie jar file (-b '${trimmed}') is not supported; pass inline 'name=value' pairs" }
+    }
+    append_cookie_header(mut parsed, trimmed)
+}
+
+priv fn apply_user_flag(mut parsed: ParsedCurl, raw: str) {
+    match split_once(raw, ':') {
+        .Some((u, p)) => { parsed.basic_auth = .Some((u, p)) }
+        .None => { parsed.basic_auth = .Some((raw.clone(), "")) }
+    }
+}
+
+/// Applies a single flag (long or short) and its value when supplied via `=` or attached short form.
+priv fn apply_long_or_short_kv(mut parsed: ParsedCurl, flag: str, val: str) -> bool fails { ParseError } {
+    match flag {
+        "-X" | "--request" => {
+            parsed.method = parse_method(val)?
+            parsed.method_explicit = true
+            true
+        }
+        "-H" | "--header" => {
+            apply_header_line(mut parsed, val)
+            true
+        }
+        "-b" | "--cookie" => {
+            apply_cookie_flag(mut parsed, val)?
+            true
+        }
+        "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
+            append_body_chunk(mut parsed, val, false)?
+            true
+        }
+        "--data-urlencode" => {
+            append_body_chunk(mut parsed, val, true)?
+            true
+        }
+        "-A" | "--user-agent" => {
+            push_header(mut parsed, "User-Agent", val)
+            true
+        }
+        "-e" | "--referer" => {
+            push_header(mut parsed, "Referer", val)
+            true
+        }
+        "-x" | "--proxy" => {
+            parsed.proxy = .Some(val.clone())
+            true
+        }
+        "--url" => {
+            parsed.url = val.clone()
+            true
+        }
+        "-u" | "--user" => {
+            apply_user_flag(mut parsed, val)
+            true
+        }
+        "-m" | "--max-time" | "-o" | "--output" => {
+            true
+        }
+        _ => false
+    }
+}
+
+/// Parses a `curl` command string into a `ParsedCurl` structure.
+pub fn parse_curl(input: str) -> ParsedCurl fails { ParseError } {
+    let tokens = tokenize_curl(input)?
+    if tokens.len() == 0 {
+        fail ParseError { message: "empty cURL command" }
+    }
+
+    let parsed = ParsedCurl {
+        method: .Get,
+        method_explicit: false,
+        url: "",
+        headers: [],
+        header_order: [],
+        cookie_header: .None,
+        cookies: [],
+        body: .None,
+        data_as_query: false,
+        basic_auth: .None,
+        proxy: .None,
+        follow_redirects: false,
+        insecure: false,
+        force_http1: false,
+    }
+
+    let i: u64 = 0
+    let first = ascii_lower(tokens[0])
+    if first == "curl" || first == "curl.exe" {
+        i = 1
+    }
+
+    let stop_flags = false
+    while i < tokens.len() {
+        let tok = tokens[i].clone()
+        if !stop_flags && tok == "--" {
+            stop_flags = true
+            i = i + 1
+            continue
+        }
+        if stop_flags || tok.len() == 0 || tok.byte(0) != '-' {
+            if parsed.url.len() == 0 {
+                parsed.url = tok
+            }
+            i = i + 1
+            continue
+        }
+
+        // Handle `--flag=value`.
+        if tok.starts_with("--") {
+            if split_once(tok, '=') is .Some((flag, val)) {
+                let _ = apply_long_or_short_kv(mut parsed, flag, val)?
+                i = i + 1
+                continue
+            }
+        }
+
+        match tok {
+            "-X" | "--request" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-H" | "--header" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-b" | "--cookie" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "--data-urlencode" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-A" | "--user-agent" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-e" | "--referer" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-x" | "--proxy" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "--url" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-u" | "--user" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-G" | "--get" => {
+                parsed.data_as_query = true
+                if !parsed.method_explicit {
+                    parsed.method = .Get
+                }
+            }
+            "-I" | "--head" => {
+                parsed.method = .Head
+                parsed.method_explicit = true
+            }
+            "-L" | "--location" => {
+                parsed.follow_redirects = true
+            }
+            "-k" | "--insecure" => {
+                parsed.insecure = true
+            }
+            "--http1.1" => {
+                parsed.force_http1 = true
+            }
+            "--compressed" | "-s" | "--silent" | "-S" | "--show-error" | "-v" | "--verbose" | "--http2" | "--http3" | "-i" | "--include" => {}
+            "-m" | "--max-time" | "-o" | "--output" => {
+                let _ = take_next(tokens, mut i, tok)?
+            }
+            _ => {
+                // Handle attached short value flags (`-XPOST`, `-H'a: b'`, `-d'...'`) and bundled short booleans (`-sSL`, `-ik`).
+                if tok.len() > 2 && !tok.starts_with("--") {
+                    let short_flag = tok[0..2].clone()
+                    let rest = tok[2..tok.len()].clone()
+                    if !apply_long_or_short_kv(mut parsed, short_flag, rest)? {
+                        for j in 1..tok.len() {
+                            match tok.byte(j) {
+                                'L' => { parsed.follow_redirects = true }
+                                'k' => { parsed.insecure = true }
+                                'G' => {
+                                    parsed.data_as_query = true
+                                    if !parsed.method_explicit { parsed.method = .Get }
+                                }
+                                'I' => {
+                                    parsed.method = .Head
+                                    parsed.method_explicit = true
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    if parsed.url.len() == 0 {
+        fail ParseError { message: "no URL found in cURL command" }
+    }
+    if !parsed.url.contains("://") {
+        parsed.url = "http://${parsed.url}"
+    }
+
+    if parsed.data_as_query {
+        if parsed.body is .Some(q) {
+            parsed.url = append_raw_query(parsed.url, q)
+            parsed.body = .None
+        }
+    }
+
+    parsed
+}
+
+/// Applies CLI `-H 'Key: Value'` overrides onto a `ParsedCurl` before profile auto-detection
+/// and request construction. A CLI `Cookie` override replaces any prior cookies from the cURL.
+pub fn apply_header_overrides(mut parsed: ParsedCurl, overrides: Vec<(str, str)>) {
+    for i in 0..overrides.len() {
+        let (k, v) = overrides[i]
+        if std.text.eq_ignore_ascii_case(trim_ascii(k), "cookie") {
+            parsed.cookie_header = .None
+            parsed.cookies.clear()
+        }
+        push_header(mut parsed, k, v)
+    }
+}
+
+/// Converts a `ParsedCurl` into a `tls_client.Request` with the selected browser profile.
+pub fn to_request(move parsed: ParsedCurl, profile: tls_client.Profile, proxy_override: Option<str>, timeout_ms: u64, as_bytes: bool) -> tls_client.Request {
+    let req = tls_client.Request.new(parsed.method, parsed.url)
+        .with_profile(profile)
+        .with_timeout_ms(timeout_ms)
+        .with_follow_redirects(parsed.follow_redirects)
+        .with_insecure_skip_verify(parsed.insecure)
+        .with_force_http1(parsed.force_http1)
+        .with_without_cookie_jar(!parsed.follow_redirects)
+        .with_response_as_bytes(as_bytes)
+
+    let has_content_type = has_header_name_ci(parsed.headers, "content-type")
+    let has_auth = has_header_name_ci(parsed.headers, "authorization")
+
+    if parsed.basic_auth is .Some((user, pass)) {
+        if !has_auth {
+            req = req.with_basic_auth(user, pass)
+            push_header_order_unique(mut parsed.header_order, "authorization")
+        }
+    }
+
+    for (k, v) in parsed.headers {
+        req = req.with_header(k, v)
+    }
+
+    if parsed.cookie_header is .Some(raw_cookie) {
+        req = req.with_header("cookie", raw_cookie)
+    }
+
+    if parsed.body is .Some(body) {
+        if !has_content_type {
+            req = req.with_header("content-type", "application/x-www-form-urlencoded")
+            push_header_order_unique(mut parsed.header_order, "content-type")
+        }
+        req = req.with_text_body(body)
+    }
+
+    if parsed.header_order.len() > 0 {
+        req = req.with_header_order(move parsed.header_order)
+    }
+
+    match proxy_override {
+        .Some(p) => { req = req.with_proxy(p) }
+        .None => {
+            if parsed.proxy is .Some(p) {
+                req = req.with_proxy(p)
+            }
+        }
+    }
+    req
+}

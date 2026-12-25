@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  TLS_CLIENT_REF: "4b5ffb002112057b4e4a23a767c3caa001cf3061"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            blood_host: macos-arm64
+          - os: ubuntu-24.04
+            blood_host: linux-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Shell syntax check
+        run: sh -n install.sh
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.local/blood"
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --tlsv1.2 "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL --proto '=https' --tlsv1.2 "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          rm -rf "$tmp"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Install libtls-client
+        run: |
+          set -eu
+          tmp="$(mktemp -d)"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/${TLS_CLIENT_REF}/native/fetch_or_build.sh" \
+            -o "$tmp/fetch_or_build.sh"
+          chmod +x "$tmp/fetch_or_build.sh"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            "$tmp/fetch_or_build.sh" --install
+          else
+            "$tmp/fetch_or_build.sh"
+            sudo install -m 0755 "$tmp/libtls-client.so" /usr/local/lib/libtls-client.so
+            sudo ldconfig
+          fi
+          rm -rf "$tmp"
+
+      - name: Check, lint, test, build, and CLI smoke tests
+        run: |
+          set -eu
+          blood check
+          blood lint
+          blood test
+          blood build harun.main -o /tmp/harun-ci
+          /tmp/harun-ci --version
+          /tmp/harun-ci --list-profiles --json | grep -q '"chrome_154"'
+          out="$(printf "curl 'https://u:pw@example.com/api' -H 'Authorization: Bearer sec' -H 'User-Agent: Mozilla/5.0 Firefox/148.0'\n" | /tmp/harun-ci --dry-run --json)"
+          echo "$out" | grep -q '"firefox_148"'
+          echo "$out" | grep -q 'https://\*\*\*@example.com/api'
+          ! echo "$out" | grep -q 'Bearer sec'
+          set +e
+          /tmp/harun-ci --json --profiel firefox148 >/dev/null
+          rc=$?
+          set -e
+          test "$rc" -eq 2
+          rm -f /tmp/harun-ci

@@ -1,0 +1,243 @@
+/// Parses CLI browser profile names and auto-detects profiles from request headers.
+namespace harun
+
+pub const VALID_PROFILES_LIST: str = "auto, chrome (120/124/131/133/144/146/150/152/154), brave (146), firefox (120/123/132/133/135/147/148), safari (15_6_1/16_0/27_2), safari_ipad_15_6, safari_ios (16_0/17_0/18_0/18_5/26_0), opera (89/90/91), okhttp (11/12/13), cloudscraper, or custom:<id>"
+
+/// Returns all built-in `tls-client` v1.18.1 profile identifiers supported by `harun`.
+pub fn supported_profiles() -> Vec<str> {
+    [
+        "chrome_120", "chrome_124", "chrome_131", "chrome_133", "chrome_144",
+        "chrome_146", "chrome_150", "chrome_152", "chrome_154",
+        "brave_146",
+        "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135",
+        "firefox_147", "firefox_148",
+        "safari_15_6_1", "safari_16_0", "safari_27_2", "safari_ipad_15_6",
+        "safari_ios_16_0", "safari_ios_17_0", "safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0",
+        "opera_89", "opera_90", "opera_91",
+        "okhttp4_android_11", "okhttp4_android_12", "okhttp4_android_13",
+        "cloudscraper",
+    ]
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        out.push_byte(lb)
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn extract_major_after(s: str, prefix: str) -> Option<u64> {
+    let pos = try { s.find(prefix)? } catch { NotFound { .. } => return .None }
+    let start = pos + prefix.len()
+    let end = start
+    while end < s.len() {
+        let b = s.byte(end)
+        if b >= '0' && b <= '9' {
+            end = end + 1
+        } else {
+            break ()
+        }
+    }
+    if end == start { return .None }
+    let digits: view str = s[start..end]
+    try { .Some(std.num.parse_u64(digits)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+priv fn chrome_for_major(v: u64) -> tls_client.Profile {
+    if v <= 121 { .Chrome120 }
+    else if v <= 127 { .Chrome124 }
+    else if v <= 132 { .Chrome131 }
+    else if v <= 138 { .Chrome133 }
+    else if v <= 145 { .Chrome144 }
+    else if v <= 148 { .Chrome146 }
+    else if v <= 151 { .Chrome150 }
+    else if v <= 153 { .Chrome152 }
+    else { .Chrome154 }
+}
+
+priv fn firefox_for_major(v: u64) -> tls_client.Profile {
+    if v <= 121 { .Firefox120 }
+    else if v <= 127 { .Firefox123 }
+    else if v <= 132 { .Firefox132 }
+    else if v <= 134 { .Firefox133 }
+    else if v <= 140 { .Firefox135 }
+    else if v <= 147 { .Firefox147 }
+    else { .Firefox148 }
+}
+
+priv fn opera_for_major(v: u64) -> tls_client.Profile {
+    if v <= 89 { .Opera89 }
+    else if v == 90 { .Opera90 }
+    else { .Opera91 }
+}
+
+priv fn safari_ios_for_ua(ua: str) -> tls_client.Profile {
+    if ua.contains("OS 18_5") || ua.contains("OS 18_6") || ua.contains("OS 18_7") {
+        return .SafariIos18_5
+    }
+    match extract_major_after(ua, "OS ") {
+        .Some(v) => {
+            if v <= 16 { .SafariIos16_0 }
+            else if v == 17 { .SafariIos17_0 }
+            else if v == 18 { .SafariIos18_0 }
+            else { .SafariIos26_0 }
+        }
+        .None => .SafariIos26_0
+    }
+}
+
+priv fn header_value_ci(headers: Vec<(str, str)>, target: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if std.text.eq_ignore_ascii_case(k, target) {
+            found = .Some(v.clone())
+        }
+    }
+    found
+}
+
+/// Auto-detects the closest browser profile from `sec-ch-ua` and `user-agent` headers.
+/// Falls back to `Profile.Chrome154` when no browser signature is present.
+pub fn detect_profile_from_headers(headers: Vec<(str, str)>) -> tls_client.Profile {
+    if header_value_ci(headers, "sec-ch-ua") is .Some(ch_ua) {
+        let low = ascii_lower(ch_ua)
+        if low.contains("brave") {
+            return .Brave146
+        }
+        if low.contains("opera") {
+            match extract_major_after(low, "opera\";v=\"") {
+                .Some(v) => return opera_for_major(v)
+                .None => return .Opera91
+            }
+        }
+        if extract_major_after(low, "google chrome\";v=\"") is .Some(v) {
+            return chrome_for_major(v)
+        }
+        if extract_major_after(low, "chromium\";v=\"") is .Some(v) {
+            return chrome_for_major(v)
+        }
+    }
+
+    if header_value_ci(headers, "user-agent") is .Some(ua) {
+        let low = ascii_lower(ua)
+        if extract_major_after(low, "firefox/") is .Some(v) {
+            return firefox_for_major(v)
+        }
+        if extract_major_after(low, "opr/") is .Some(v) {
+            return opera_for_major(v)
+        }
+        if extract_major_after(low, "opera/") is .Some(v) {
+            return opera_for_major(v)
+        }
+        if low.contains("okhttp/") {
+            return .OkHttp4Android13
+        }
+        if low.contains("brave/") {
+            return .Brave146
+        }
+        if extract_major_after(low, "chrome/") is .Some(v) {
+            return chrome_for_major(v)
+        }
+        if extract_major_after(low, "crios/") is .Some(v) {
+            return chrome_for_major(v)
+        }
+        if low.contains("safari/") {
+            if low.contains("ipad") {
+                return .SafariIpad15_6
+            }
+            if low.contains("iphone") || low.contains("ipod") || low.contains("mobile/") {
+                return safari_ios_for_ua(ua)
+            }
+            match extract_major_after(low, "version/") {
+                .Some(v) => {
+                    if v <= 15 { return .Safari15_6_1 }
+                    else if v <= 17 { return .Safari16_0 }
+                    else { return .Safari27_2 }
+                }
+                .None => return .Safari27_2
+            }
+        }
+    }
+
+    .Chrome154
+}
+
+/// Parses an explicit profile identifier (case-insensitive, `-` and `_` ignored).
+/// Use `custom:<id>` to pass an arbitrary upstream `libtls-client` identifier.
+/// Rejects unknown names so typos never silently fall back to `chrome_133` in Go.
+pub fn parse_profile(raw: str) -> tls_client.Profile fails { ParseError } {
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() {
+        fail ParseError { message: "empty profile name. Valid profiles: ${VALID_PROFILES_LIST}" }
+    }
+    let lower = ascii_lower(trimmed)
+    if lower.starts_with("custom:") {
+        let custom_id = trim_ascii(trimmed[7..trimmed.len()])
+        if custom_id.is_empty() {
+            fail ParseError { message: "custom profile id must not be empty (expected custom:<id>)" }
+        }
+        return .Custom(move custom_id)
+    }
+
+    let norm = std.bytes.Bytes.new()
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b != '_' && b != '-' {
+            norm.push_byte(b)
+        }
+    }
+    let key = try { std.text.from_utf8_slice(norm.view_of())? } catch { std.Malformed { .. } => lower }
+    match key {
+        "chrome120" => .Chrome120
+        "chrome124" => .Chrome124
+        "chrome131" => .Chrome131
+        "chrome133" => .Chrome133
+        "chrome144" => .Chrome144
+        "chrome146" => .Chrome146
+        "chrome150" => .Chrome150
+        "chrome152" => .Chrome152
+        "chrome154" | "chrome" => .Chrome154
+        "brave146" | "brave" => .Brave146
+        "firefox120" => .Firefox120
+        "firefox123" => .Firefox123
+        "firefox132" => .Firefox132
+        "firefox133" => .Firefox133
+        "firefox135" => .Firefox135
+        "firefox147" => .Firefox147
+        "firefox148" | "firefox" => .Firefox148
+        "safari1561" => .Safari15_6_1
+        "safari160" => .Safari16_0
+        "safari272" | "safari" => .Safari27_2
+        "safariipad156" => .SafariIpad15_6
+        "safariios160" => .SafariIos16_0
+        "safariios170" => .SafariIos17_0
+        "safariios180" => .SafariIos18_0
+        "safariios185" => .SafariIos18_5
+        "safariios260" | "safariios" => .SafariIos26_0
+        "opera89" => .Opera89
+        "opera90" => .Opera90
+        "opera91" | "opera" => .Opera91
+        "okhttp4android11" => .OkHttp4Android11
+        "okhttp4android12" => .OkHttp4Android12
+        "okhttp4android13" | "okhttp" => .OkHttp4Android13
+        "cloudscraper" => .Cloudscraper
+        _ => fail ParseError { message: "unknown profile '${raw}'. Valid profiles: ${VALID_PROFILES_LIST}" }
+    }
+}
+
+/// Resolves `"auto"` from request headers or parses an explicit profile name.
+/// Returns `(profile, is_auto)`.
+pub fn resolve_profile(profile_arg: str, headers: Vec<(str, str)>) -> (tls_client.Profile, bool) fails { ParseError } {
+    if ascii_lower(trim_ascii(profile_arg)) == "auto" {
+        (detect_profile_from_headers(headers), true)
+    } else {
+        (parse_profile(profile_arg)?, false)
+    }
+}

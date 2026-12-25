@@ -1,0 +1,300 @@
+/// Unit tests for `harun` using `tls_client.Transport.Fixed` and `std.sys.MemFs` (zero network, zero disk).
+namespace harun
+
+test "parse_profile aliases, custom prefix, and strict unknown rejection" {
+    assert parse_profile("chrome154")?.identifier() == "chrome_154"
+    assert parse_profile("Chrome_133")?.identifier() == "chrome_133"
+    assert parse_profile("firefox-148")?.identifier() == "firefox_148"
+    assert parse_profile("safari")?.identifier() == "safari_27_2"
+    assert parse_profile("custom:my_upstream_id")?.identifier() == "my_upstream_id"
+
+    let typo_rejected = try { let _ = parse_profile("firefx148")?; false } catch {
+        ParseError { message } => message.contains("unknown profile") && message.contains("Valid profiles:")
+    }
+    assert typo_rejected
+
+    let empty_custom_rejected = try { let _ = parse_profile("custom:")?; false } catch {
+        ParseError { .. } => true
+    }
+    assert empty_custom_rejected
+}
+
+test "auto profile detection matches Firefox, Safari, Brave, Chrome versions, and falls back to Chrome154" {
+    let ff_headers: Vec<(str, str)> = [("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0")]
+    let (ff_prof, ff_auto) = resolve_profile("auto", ff_headers)?
+    assert ff_auto && ff_prof == .Firefox135
+
+    let ch_headers: Vec<(str, str)> = [("sec-ch-ua", "\"Chromium\";v=\"133\", \"Google Chrome\";v=\"133\"")]
+    let (ch_prof, ch_auto) = resolve_profile("auto", ch_headers)?
+    assert ch_auto && ch_prof == .Chrome133
+
+    let brave_headers: Vec<(str, str)> = [("sec-ch-ua", "\"Brave\";v=\"146\", \"Chromium\";v=\"146\"")]
+    let (br_prof, _) = resolve_profile("auto", brave_headers)?
+    assert br_prof == .Brave146
+
+    let saf_headers: Vec<(str, str)> = [("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15")]
+    let (saf_prof, _) = resolve_profile("auto", saf_headers)?
+    assert saf_prof == .Safari16_0
+
+    let ios_headers: Vec<(str, str)> = [("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1")]
+    let (ios_prof, _) = resolve_profile("auto", ios_headers)?
+    assert ios_prof == .SafariIos18_5
+
+    let empty_headers: Vec<(str, str)> = []
+    let (fallback, is_auto) = resolve_profile("auto", empty_headers)?
+    assert is_auto && fallback == .Chrome154
+
+    let (explicit, exp_auto) = resolve_profile("firefox148", ch_headers)?
+    assert !exp_auto && explicit == .Firefox148
+}
+
+test "tokenize_curl handles Chrome ANSI-C escapes, trailing backslash, and invalid surrogates" {
+    let cmd = "curl 'https://example.com/api' \\\n  -H 'accept: application/json' \\\n  -H $'x-note: it\\'s\\x21\\U0001F600' \\\n  --data-raw '{\"ok\":true}' \\\n  --compressed \\"
+    let toks = tokenize_curl(cmd)?
+    assert toks.len() == 9
+    assert toks[0] == "curl"
+    assert toks[1] == "https://example.com/api"
+    assert toks[5] == "x-note: it's!\u{1F600}"
+    assert toks[7] == "{\"ok\":true}"
+
+    let bad_surrogate = try { let _ = tokenize_curl("curl $'\\uD800'")?; false } catch {
+        ParseError { .. } => true
+    }
+    assert bad_surrogate
+}
+
+test "parse_curl and to_request preserve raw Cookie header position, header_order dedup, and curl flags" {
+    let cmd = "curl 'https://example.com/post' -H 'Accept: */*' -H 'Cookie: sid=a=b; raw=\"1,2\"' -b 'extra=yes' -H 'X-Second: 2' -H 'Accept: application/json' --data-raw='{\"a\":1}' -sSk"
+    let parsed = parse_curl(cmd)?
+    assert parsed.method == .Post
+    assert parsed.url == "https://example.com/post"
+    assert parsed.insecure
+    assert !parsed.follow_redirects
+    assert parsed.cookie_header == .Some("sid=a=b; raw=\"1,2\"; extra=yes")
+    assert parsed.header_order.len() == 3
+    assert parsed.header_order[0] == "accept"
+    assert parsed.header_order[1] == "cookie"
+    assert parsed.header_order[2] == "x-second"
+
+    let req = to_request(move parsed, .Chrome154, .None, 12000, false)
+    assert req.without_cookie_jar
+    assert req.cookies.is_empty()
+    assert req.headers.get_view("cookie") == .Some("sid=a=b; raw=\"1,2\"; extra=yes")
+    assert req.headers.get_view("Accept") == .Some("application/json")
+    assert req.headers.get_view("content-type") == .Some("application/x-www-form-urlencoded")
+    assert req.header_order[0] == "accept"
+    assert req.header_order[1] == "cookie"
+    assert req.header_order[2] == "x-second"
+    assert req.header_order[3] == "content-type"
+    assert req.timeout_ms == 12000
+}
+
+test "parse_curl supports -XPOST, -u Basic Auth, --data-urlencode, -G query mode, and rejects unsupported @file / cookie jar file" {
+    let auth_cmd = "curl -XPUT -u 'alice:s3cr3t' --header='Content-Type: application/json' -d'{\"x\":1}' https://api.example.com/item -L"
+    let p_auth = parse_curl(auth_cmd)?
+    assert p_auth.method == .Put
+    assert p_auth.follow_redirects
+    let r_auth = to_request(move p_auth, .Firefox148, .Some("http://127.0.0.1:8080"), 5000, true)
+    assert !r_auth.without_cookie_jar
+    assert r_auth.response_as_bytes
+    assert r_auth.proxy_url == .Some("http://127.0.0.1:8080")
+    assert r_auth.headers.get_view("authorization") == .Some("Basic YWxpY2U6czNjcjN0")
+    assert r_auth.headers.get_view("Content-Type") == .Some("application/json")
+
+    let get_cmd = "curl -G --data-urlencode 'q=blood tls' --data-urlencode 'tag=a&b' 'https://example.com/search#top'"
+    let p_get = parse_curl(get_cmd)?
+    assert p_get.method == .Get
+    assert p_get.body is .None
+    assert p_get.url == "https://example.com/search?q=blood+tls&tag=a%26b#top"
+
+    let file_body_refused = try { let _ = parse_curl("curl -d @payload.json https://example.com")?; false } catch {
+        ParseError { message } => message.contains("file body")
+    }
+    assert file_body_refused
+
+    let cookie_file_refused = try { let _ = parse_curl("curl -b cookies.txt https://example.com")?; false } catch {
+        ParseError { message } => message.contains("cookie jar file")
+    }
+    assert cookie_file_refused
+}
+
+test "parse_cli_args handles overrides, --fail, --raw, --, timeout overflow, and unknown flags" {
+    let action = parse_cli_args([
+        "--profile=firefox148",
+        "-H", "Authorization: Bearer tok1",
+        "--header=X-Trace: 42",
+        "--fail",
+        "--raw",
+        "--timeout-ms", "5000",
+        "--",
+        "curl", "'https://example.com'",
+    ])?
+    match action {
+        .Run { options, file_path, positional_curl } => {
+            assert options.profile == "firefox148"
+            assert options.header_overrides.len() == 2
+            assert options.header_overrides[0].0 == "Authorization"
+            assert options.header_overrides[0].1 == "Bearer tok1"
+            assert options.fail_on_http_error
+            assert options.raw_bytes
+            assert options.timeout_ms == 5000
+            assert file_path is .None
+            assert positional_curl == .Some("curl 'https://example.com'")
+        }
+        _ => assert false
+    }
+
+    let bad_flag = try { let _ = parse_cli_args(["--profiel", "firefox148"])?; false } catch {
+        ParseError { message } => message.contains("unknown option")
+    }
+    assert bad_flag
+
+    let overflow_to = try { let _ = parse_cli_args(["--timeout-ms", "99999999999999999999999"])?; false } catch {
+        ParseError { message } => message.contains("overflows")
+    }
+    assert overflow_to
+
+    let zero_to = try { let _ = parse_cli_args(["--timeout-ms", "0"])?; false } catch {
+        ParseError { .. } => true
+    }
+    assert zero_to
+
+    let bad_hdr = try { let _ = parse_cli_args(["-H", "NoColonHere"])?; false } catch {
+        ParseError { .. } => true
+    }
+    assert bad_hdr
+}
+
+test "replay_curl writes --out via MemFs, enforces --fail exit 22, and rejects invalid profiles" {
+    let bin_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+    let stub = tls_client.Response {
+        status: 200u16,
+        target: "https://example.com/img.png",
+        protocol: "h2",
+        headers: Map.new(),
+        cookies: Map.new(),
+        session_id: .None,
+        body: .Bytes(move bin_bytes),
+    }
+    let opts = RunOptions.default()
+    opts.out_path = .Some("/out.png")
+    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs } {
+        let code = replay_curl("curl 'https://example.com/img.png'", opts)
+        assert code == 0
+        let written = std.sys.Fs.read("/out.png")?
+        assert written.len() == 4
+        assert written[0] == 0x89u8 && written[1] == 0x50u8 && written[2] == 0x4Eu8 && written[3] == 0x47u8
+    }
+
+    let err_stub = tls_client.Response {
+        status: 403u16,
+        target: "https://example.com/blocked",
+        protocol: "h2",
+        headers: Map.new(),
+        cookies: Map.new(),
+        session_id: .None,
+        body: .Text("forbidden"),
+    }
+    let fail_opts = RunOptions.default()
+    fail_opts.fail_on_http_error = true
+    fail_opts.out_path = .Some("/blocked.txt")
+    provide { tls_client.Transport.Fixed(move err_stub), std.sys.SystemStdio, std.sys.MemFs } {
+        let code = replay_curl("curl 'https://example.com/blocked'", fail_opts)
+        assert code == 22
+    }
+
+    let bad_prof_opts = RunOptions.default()
+    bad_prof_opts.profile = "nonexistent_browser"
+    let dummy = tls_client.Response { status: 200u16, protocol: "h2", body: .Text("ok") }
+    provide { tls_client.Transport.Fixed(move dummy), std.sys.SystemStdio, std.sys.MemFs } {
+        let code = replay_curl("curl 'https://example.com'", bad_prof_opts)
+        assert code == 2
+    }
+}
+
+test "agent features: --list-profiles, --dry-run --json redaction, --max-bytes, and --json error schema" {
+    let profiles = supported_profiles()
+    assert profiles.len() == 33
+    let prof_json = format_profiles_output(true)
+    assert prof_json.contains("\"ok\":true")
+    assert prof_json.contains("\"chrome_154\"")
+    assert prof_json.contains("\"firefox_148\"")
+
+    let list_action = parse_cli_args(["--list-profiles", "--json"])?
+    match list_action {
+        .ListProfiles { json_output } => assert json_output
+        _ => assert false
+    }
+
+    let agent_action = parse_cli_args(["--json", "--max-bytes=4096", "--show-secrets", "--dry-run"])?
+    match agent_action {
+        .Run { options, .. } => {
+            assert options.json_output
+            assert options.max_bytes == .Some(4096)
+            assert options.show_secrets
+            assert options.dry_run
+        }
+        _ => assert false
+    }
+
+    let zero_max = try { let _ = parse_cli_args(["--max-bytes", "0"])?; false } catch {
+        ParseError { .. } => true
+    }
+    assert zero_max
+
+    let parsed = parse_curl("curl 'https://user:topsecret@example.com/api' -H 'Authorization: Bearer tok999' -H 'Cookie: sid=xyz' -H 'Accept: application/json'")?
+    let redacted_json = format_dry_run_json(parsed, "chrome_154", true, false)
+    assert !redacted_json.contains("topsecret")
+    assert !redacted_json.contains("tok999")
+    assert !redacted_json.contains("sid=xyz")
+    assert redacted_json.contains("https://***@example.com/api")
+    assert redacted_json.contains("\"Authorization\":\"***\"")
+    assert redacted_json.contains("\"cookie\":\"***\"")
+
+    let raw_json = format_dry_run_json(parsed, "chrome_154", true, true)
+    assert raw_json.contains("topsecret")
+    assert raw_json.contains("tok999")
+    assert raw_json.contains("sid=xyz")
+
+    let err_json = format_error_json("cli_error", "bad flag", 2)
+    assert err_json.contains("\"ok\":false")
+    assert err_json.contains("\"error_kind\":\"cli_error\"")
+    assert err_json.contains("\"exit_code\":2")
+
+    // Verify --json + --max-bytes + --out work end-to-end without trapping on multibyte UTF-8.
+    let utf8_stub = tls_client.Response {
+        status: 200u16,
+        target: "https://example.com/tr",
+        protocol: "h2",
+        headers: Map.new(),
+        cookies: Map.new(),
+        session_id: .None,
+        body: .Text("merhaba dünya!"),
+    }
+    let jopts = RunOptions.default()
+    jopts.json_output = true
+    jopts.max_bytes = .Some(10)
+    provide { tls_client.Transport.Fixed(move utf8_stub), std.sys.SystemStdio, std.sys.MemFs } {
+        let code = replay_curl("curl 'https://example.com/tr'", jopts)
+        assert code == 0
+    }
+}
+
+test "edge cases: schemeless URL, empty --data-raw POST, CLI Cookie/Authorization replacement" {
+    let p_no_scheme = parse_curl("curl localhost:8080/health")?
+    assert p_no_scheme.url == "http://localhost:8080/health"
+
+    let p_empty_post = parse_curl("curl 'https://example.com/logout' --data-raw ''")?
+    assert p_empty_post.method == .Post
+    assert p_empty_post.body == .Some("")
+
+    let p_ov = parse_curl("curl 'https://example.com/api' -H 'authorization: Bearer old' -H 'cookie: sid=old; x=1'")?
+    apply_header_overrides(mut p_ov, [("Authorization", "Bearer fresh"), ("Cookie", "sid=new")])
+    assert p_ov.headers.len() == 1
+    assert p_ov.headers[0].0 == "Authorization" && p_ov.headers[0].1 == "Bearer fresh"
+    assert p_ov.cookie_header == .Some("sid=new")
+    assert p_ov.cookies.len() == 1
+    let dr = format_dry_run_json(p_ov, "chrome_154", true, false)
+    assert dr.contains("\"Authorization\":\"***\"")
+    assert !dr.contains("\"authorization\":")
+}

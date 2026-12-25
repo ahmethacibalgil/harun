@@ -1,0 +1,262 @@
+/// CLI entry point for `harun`: replay DevTools "Copy as cURL" with real browser TLS fingerprints.
+namespace harun
+
+priv const VERSION: str = "0.1.0"
+
+pub enum CliAction {
+    Help,
+    Version,
+    ListProfiles {
+        json_output: bool,
+    },
+    Run {
+        options: RunOptions,
+        file_path: Option<str>,
+        positional_curl: Option<str>,
+    },
+}
+
+priv fn print_usage() -> u8 needs { std.sys.Stdio } {
+    let text = "harun ${VERSION} - replay DevTools \"Copy as cURL\" with real browser TLS fingerprints\n\nUsage:\n  pbpaste | harun [options]\n  harun [options] --file <path>\n  harun [options] \"<curl command>\"\n  harun [options] -- curl <args...>\n\nOptions:\n  -p, --profile <name>     Browser profile (default: auto; e.g. chrome154, firefox148, safari27_2, custom:<id>)\n  -H, --header <K: V>      Override or add a request header (repeatable)\n  -x, --proxy <url>        Override proxy URL\n  -o, --out <path>         Save raw response bytes to file\n  -f, --file <path>        Read cURL command from file instead of stdin\n  -i, --include            Print response status line and headers before body\n  -v, --verbose            Print request/response summary to stderr\n      --json               Emit a single structured JSON object on stdout (agent-friendly)\n      --max-bytes <n>      Truncate stdout/JSON response body at <n> bytes\n      --show-secrets       Do not redact sensitive headers/URL credentials in --dry-run --json\n      --raw                Request raw response bytes (for piping binary to stdout)\n      --fail               Exit with code 22 on HTTP 4xx/5xx responses\n      --timeout-ms <ms>    Request timeout in milliseconds (default: 30000)\n      --dry-run            Parse and print summary without sending request\n      --list-profiles      List built-in browser profiles (supports --json)\n  -h, --help               Show this help\n      --version            Show version\n"
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("harun io error: ${kind}")
+            1
+        }
+    }
+}
+
+priv fn parse_timeout_arg(raw: str) -> u64 fails { ParseError } {
+    let ms = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail ParseError { message: "invalid --timeout-ms value: ${raw}" }
+        std.Overflow { .. } => fail ParseError { message: "--timeout-ms value overflows u64: ${raw}" }
+    }
+    if ms == 0 || ms > tls_client.MAX_TIMEOUT_MS {
+        fail ParseError { message: "--timeout-ms must be between 1 and ${tls_client.MAX_TIMEOUT_MS}" }
+    }
+    ms
+}
+
+priv fn parse_max_bytes_arg(raw: str) -> u64 fails { ParseError } {
+    let limit = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail ParseError { message: "invalid --max-bytes value: ${raw}" }
+        std.Overflow { .. } => fail ParseError { message: "--max-bytes value overflows u64: ${raw}" }
+    }
+    if limit == 0 {
+        fail ParseError { message: "--max-bytes must be greater than zero" }
+    }
+    limit
+}
+
+priv fn parse_cli_header_override(raw: str) -> (str, str) fails { ParseError } {
+    match split_once(raw, ':') {
+        .Some((k, v)) => {
+            let name = trim_ascii(k)
+            if name.is_empty() {
+                fail ParseError { message: "invalid -H/--header value (empty header name): ${raw}" }
+            }
+            (name, trim_ascii(v))
+        }
+        .None => fail ParseError { message: "invalid -H/--header value (expected 'Name: Value'): ${raw}" }
+    }
+}
+
+priv fn take_cli_val(args: Vec<str>, mut idx: u64, flag: str) -> str fails { ParseError } {
+    if idx + 1 >= args.len() {
+        fail ParseError { message: "missing value for ${flag}" }
+    }
+    idx = idx + 1
+    args[idx].clone()
+}
+
+priv fn apply_cli_kv(mut opts: RunOptions, mut file_path: Option<str>, flag: str, val: str) -> bool fails { ParseError } {
+    match flag {
+        "-p" | "--profile" => {
+            opts.profile = val.clone()
+            true
+        }
+        "-H" | "--header" => {
+            let pair = parse_cli_header_override(val)?
+            opts.header_overrides.push(move pair)
+            true
+        }
+        "-x" | "--proxy" => {
+            opts.proxy = .Some(val.clone())
+            true
+        }
+        "-o" | "--out" => {
+            opts.out_path = .Some(val.clone())
+            true
+        }
+        "-f" | "--file" => {
+            file_path = .Some(val.clone())
+            true
+        }
+        "--timeout-ms" => {
+            opts.timeout_ms = parse_timeout_arg(val)?
+            true
+        }
+        "--max-bytes" => {
+            opts.max_bytes = .Some(parse_max_bytes_arg(val)?)
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn args_want_json(args: Vec<str>) -> bool {
+    for i in 0..args.len() {
+        if args[i] == "--" { return false }
+        if args[i] == "--json" { return true }
+    }
+    false
+}
+
+/// Parses `harun` CLI arguments strictly, rejecting unknown flags and overflowed numbers.
+pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
+    let opts = RunOptions.default()
+    let file_path: Option<str> = .None
+    let positional_parts: Vec<str> = []
+    let after_double_dash = false
+    let list_profiles = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if after_double_dash {
+            positional_parts.push(move a)
+            i = i + 1
+            continue
+        }
+        if a == "--" {
+            after_double_dash = true
+            i = i + 1
+            continue
+        }
+        if a.starts_with("--") {
+            if split_once(a, '=') is .Some((flag, val)) {
+                if !apply_cli_kv(mut opts, mut file_path, flag, val)? {
+                    fail ParseError { message: "unknown option: ${flag}" }
+                }
+                i = i + 1
+                continue
+            }
+        }
+
+        match a {
+            "-h" | "--help" => return .Help
+            "--version" => return .Version
+            "--list-profiles" => { list_profiles = true }
+            "-p" | "--profile" | "-H" | "--header" | "-x" | "--proxy" | "-o" | "--out" | "-f" | "--file" | "--timeout-ms" | "--max-bytes" => {
+                let val = take_cli_val(args, mut i, a)?
+                let _ = apply_cli_kv(mut opts, mut file_path, a, val)?
+            }
+            "-i" | "--include" => { opts.include_headers = true }
+            "-v" | "--verbose" => { opts.verbose = true }
+            "--dry-run" => { opts.dry_run = true }
+            "--raw" => { opts.raw_bytes = true }
+            "--fail" => { opts.fail_on_http_error = true }
+            "--json" => { opts.json_output = true }
+            "--show-secrets" => { opts.show_secrets = true }
+            _ => {
+                if a.starts_with("-") && a.len() > 1 {
+                    fail ParseError { message: "unknown option: ${a} (use --help for usage, or -- before a raw cURL command)" }
+                }
+                positional_parts.push(move a)
+            }
+        }
+        i = i + 1
+    }
+
+    if list_profiles {
+        return .ListProfiles { json_output: opts.json_output }
+    }
+
+    let positional_curl: Option<str> = if positional_parts.is_empty() {
+        .None
+    } else if positional_parts.len() == 1 {
+        .Some(positional_parts[0].clone())
+    } else {
+        .Some(std.text.join(positional_parts, " "))
+    }
+
+    if file_path is .Some(_) && positional_curl is .Some(_) {
+        fail ParseError { message: "cannot combine --file with a positional cURL command" }
+    }
+
+    .Run { options: opts, file_path, positional_curl }
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } fails { ParseError } {
+    try {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()?
+    } catch {
+        std.sys.IoError { .. } => fail ParseError { message: "failed reading stdin" }
+        std.Malformed { .. } => fail ParseError { message: "stdin contains invalid UTF-8" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let raw_args = std.os.args()
+    let want_json = args_want_json(raw_args)
+
+    let action = try { parse_cli_args(raw_args)? } catch {
+        ParseError { message } => {
+            return emit_error(want_json, "cli_error", message, 2)
+        }
+    }
+
+    match action {
+        .Help => print_usage()
+        .Version => {
+            try {
+                std.sys.Stdio.write_out("harun ${VERSION}\n")?
+                0
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("harun io error: ${kind}")
+                    1
+                }
+            }
+        }
+        .ListProfiles { json_output } => {
+            try {
+                std.sys.Stdio.write_out(format_profiles_output(json_output))?
+                0
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("harun io error: ${kind}")
+                    1
+                }
+            }
+        }
+        .Run { options, file_path, positional_curl } => {
+            let json_mode = options.json_output
+            let raw_curl = try {
+                match file_path {
+                    .Some(path) => {
+                        let bytes = std.sys.Fs.read(path)?
+                        std.text.from_utf8_slice(bytes.view_of())?
+                    }
+                    .None => {
+                        match positional_curl {
+                            .Some(s) => s
+                            .None => read_stdin_all()?
+                        }
+                    }
+                }
+            } catch {
+                std.sys.IoError { kind, .. } => return emit_error(json_mode, "io_error", "${kind}", 2)
+                std.Malformed { .. } => return emit_error(json_mode, "parse_error", "input contains invalid UTF-8", 2)
+                ParseError { message } => return emit_error(json_mode, "parse_error", message, 2)
+            }
+
+            provide { tls_client.native.Sys, tls_client.native.Live } {
+                replay_curl(raw_curl, options)
+            }
+        }
+    }
+}

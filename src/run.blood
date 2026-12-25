@@ -1,0 +1,394 @@
+/// Testable runner for replaying parsed cURL requests via `tls_client.Transport`.
+namespace harun
+
+pub struct RunOptions {
+    pub profile: str,
+    pub proxy: Option<str>,
+    pub out_path: Option<str>,
+    pub header_overrides: Vec<(str, str)>,
+    pub include_headers: bool,
+    pub verbose: bool,
+    pub dry_run: bool,
+    pub raw_bytes: bool,
+    pub fail_on_http_error: bool,
+    pub json_output: bool,
+    pub show_secrets: bool,
+    pub max_bytes: Option<u64>,
+    pub timeout_ms: u64,
+}
+
+pub fn RunOptions.default() -> RunOptions {
+    RunOptions {
+        profile: "auto",
+        proxy: .None,
+        out_path: .None,
+        header_overrides: [],
+        include_headers: false,
+        verbose: false,
+        dry_run: false,
+        raw_bytes: false,
+        fail_on_http_error: false,
+        json_output: false,
+        show_secrets: false,
+        max_bytes: .None,
+        timeout_ms: tls_client.DEFAULT_TIMEOUT_MS,
+    }
+}
+
+@derive(std.Json)
+priv struct JsonDryRunOutput {
+    ok: bool,
+    dry_run: bool,
+    method: str,
+    url: str,
+    profile: str,
+    auto_profile: bool,
+    headers: Map<str, str>,
+    header_order: Vec<str>,
+    cookie_count: u64,
+    has_body: bool,
+    body_bytes: u64,
+    follow_redirects: bool,
+    insecure: bool,
+    force_http1: bool,
+    without_cookie_jar: bool,
+}
+
+@derive(std.Json)
+priv struct JsonReplayOutput {
+    ok: bool,
+    status: u16,
+    protocol: str,
+    profile: str,
+    auto_profile: bool,
+    url: str,
+    target: str,
+    elapsed_ms: u64,
+    bytes: u64,
+    truncated: bool,
+    headers: Map<str, Vec<str>>,
+    body_encoding: str,
+    body: str,
+    @std.Json(omit_empty: true) out_path: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct JsonErrorOutput {
+    ok: bool,
+    error_kind: str,
+    message: str,
+    exit_code: u8,
+}
+
+@derive(std.Json)
+priv struct JsonProfilesOutput {
+    ok: bool,
+    default: str,
+    custom_prefix: str,
+    profiles: Vec<str>,
+}
+
+priv fn is_sensitive_header(name: str) -> bool {
+    let low = ascii_lower(name)
+    low == "authorization"
+        || low == "proxy-authorization"
+        || low == "cookie"
+        || low == "set-cookie"
+        || low == "x-api-key"
+        || low == "x-auth-token"
+        || low == "x-csrf-token"
+        || low == "x-xsrf-token"
+}
+
+priv fn clone_response_headers(src: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    src.for_each { k, vs =>
+        let copied: Vec<str> = [v.clone() for v in vs]
+        out.insert(k.clone(), move copied)
+    }
+    out
+}
+
+/// Encodes a structured error object for `--json` mode.
+pub fn format_error_json(error_kind: str, message: str, exit_code: u8) -> str {
+    let payload = JsonErrorOutput {
+        ok: false,
+        error_kind: error_kind.clone(),
+        message: message.clone(),
+        exit_code,
+    }
+    std.json.encode(payload)
+}
+
+/// Formats the `--list-profiles` output in plain text or JSON.
+pub fn format_profiles_output(json_output: bool) -> str {
+    let profiles = supported_profiles()
+    if json_output {
+        let payload = JsonProfilesOutput {
+            ok: true,
+            default: "auto",
+            custom_prefix: "custom:<id>",
+            profiles,
+        }
+        "${std.json.encode(payload)}\n"
+    } else {
+        let out: str = "default: auto (falls back to chrome_154)\ncustom:  custom:<id>\n\n"
+        for i in 0..profiles.len() {
+            out.push(profiles[i])
+            out.push("\n")
+        }
+        out
+    }
+}
+
+priv fn emit_error(json_output: bool, error_kind: str, message: str, exit_code: u8) -> u8 needs { std.sys.Stdio } {
+    if json_output {
+        let line = "${format_error_json(error_kind, message, exit_code)}\n"
+        try {
+            std.sys.Stdio.write_out(line)?
+        } catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("harun io error: ${kind}")
+        }
+    } else {
+        std.sys.Stdio.eprintln("harun ${error_kind}: ${message}")
+    }
+    exit_code
+}
+
+/// Builds a redacted (or raw when `show_secrets`) dry-run JSON summary.
+priv fn format_dry_run_json(parsed: ParsedCurl, profile_id: str, auto_profile: bool, show_secrets: bool) -> str {
+    let safe_url = if show_secrets { parsed.url.clone() } else { tls_client.redact_proxy_url(parsed.url) }
+    let hdr_map: Map<str, str> = Map.new()
+    for i in 0..parsed.headers.len() {
+        let (k, v) = parsed.headers[i]
+        let val = if !show_secrets && is_sensitive_header(k) { "***" } else { v.clone() }
+        hdr_map.insert(k.clone(), move val)
+    }
+    if parsed.cookie_header is .Some(raw_c) {
+        let cval = if show_secrets { raw_c.clone() } else { "***" }
+        hdr_map.insert("cookie", move cval)
+    }
+    if parsed.basic_auth is .Some(_) {
+        if !has_header_name_ci(parsed.headers, "authorization") {
+            hdr_map.insert("authorization", if show_secrets { "Basic ***" } else { "***" })
+        }
+    }
+    let body_bytes: u64 = match parsed.body {
+        .Some(b) => b.len()
+        .None => 0
+    }
+    let order_copy: Vec<str> = [h.clone() for h in parsed.header_order]
+    let payload = JsonDryRunOutput {
+        ok: true,
+        dry_run: true,
+        method: parsed.method.as_str(),
+        url: safe_url,
+        profile: profile_id.clone(),
+        auto_profile,
+        headers: hdr_map,
+        header_order: order_copy,
+        cookie_count: parsed.cookies.len(),
+        has_body: parsed.body is .Some(_),
+        body_bytes,
+        follow_redirects: parsed.follow_redirects,
+        insecure: parsed.insecure,
+        force_http1: parsed.force_http1,
+        without_cookie_jar: !parsed.follow_redirects,
+    }
+    std.json.encode(payload)
+}
+
+/// Encodes response body with optional `--max-bytes` truncation.
+/// Returns `(encoding, body_string, truncated)`.
+priv fn encode_json_body(resp: tls_client.Response, max_bytes: Option<u64>) -> (str, str, bool) {
+    match resp.as_text() {
+        .Some(txt) => {
+            match max_bytes {
+                .Some(limit) => {
+                    if txt.len() > limit {
+                        let cut = txt.floor_char_boundary(limit)
+                        ("utf8", txt[0..cut].clone(), true)
+                    } else {
+                        ("utf8", txt.to_owned(), false)
+                    }
+                }
+                .None => ("utf8", txt.to_owned(), false)
+            }
+        }
+        .None => {
+            let raw = resp.as_bytes()
+            let (slice_len, truncated): (u64, bool) = match max_bytes {
+                .Some(limit) => if raw.len > limit { (limit, true) } else { (raw.len, false) }
+                .None => (raw.len, false)
+            }
+            let slice = raw[0..slice_len]
+            match try std.text.from_utf8_slice(slice) {
+                .Ok(s) => ("utf8", move s, truncated)
+                .Err(_) => ("base64", std.enc.base64_str(slice, std.enc.Base64.Standard), truncated)
+            }
+        }
+    }
+}
+
+pub fn replay_curl(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs } {
+    let json_mode = options.json_output
+    try {
+        let parsed = parse_curl(raw_curl)?
+        apply_header_overrides(mut parsed, options.header_overrides)
+
+        let (profile, is_auto) = resolve_profile(options.profile, parsed.headers)?
+        let profile_id = profile.identifier()
+        let auto_tag = if is_auto { " (auto)" } else { "" }
+        let method_str = parsed.method.as_str()
+        let safe_url = tls_client.redact_proxy_url(parsed.url)
+        let insecure = parsed.insecure
+
+        if options.dry_run {
+            if json_mode {
+                let json_line = "${format_dry_run_json(parsed, profile_id, is_auto, options.show_secrets)}\n"
+                std.sys.Stdio.write_out(json_line)?
+            } else {
+                let header_count = parsed.headers.len() + if parsed.cookie_header is .Some(_) { 1 } else { 0 }
+                let cookie_count = parsed.cookies.len()
+                let has_body = parsed.body is .Some(_)
+                let out_line = "method=${method_str} url=${safe_url} profile=${profile_id}${auto_tag} headers=${header_count} cookies=${cookie_count} has_body=${has_body}\n"
+                std.sys.Stdio.write_out(out_line)?
+            }
+            return 0
+        }
+
+        let as_bytes = options.raw_bytes || options.out_path is .Some(_)
+        let req = to_request(move parsed, profile, options.proxy, options.timeout_ms, as_bytes)
+
+        if options.verbose && !json_mode {
+            std.sys.Stdio.eprintln("> ${method_str} ${safe_url} (profile=${profile_id}${auto_tag})")
+            if insecure {
+                std.sys.Stdio.eprintln("harun warning: TLS certificate verification disabled (-k/--insecure)")
+            }
+        }
+
+        let start_ns = std.perf.now_ns()
+        let resp = tls_client.send(req)?
+        let end_ns = std.perf.now_ns()
+        let elapsed_ms: u64 = if end_ns >= start_ns { (end_ns - start_ns) / 1000000 } else { 0 }
+        let resp_len = resp.as_bytes().len
+        let failed_http = options.fail_on_http_error && resp.status >= 400
+
+        if options.out_path is .Some(path) {
+            let data = resp.bytes()
+            std.sys.Fs.write(path, data)?
+            if options.verbose && !json_mode {
+                std.sys.Stdio.eprintln("< ${resp.protocol} ${resp.status} (${elapsed_ms}ms, ${resp_len} bytes)")
+                std.sys.Stdio.eprintln("saved ${resp_len} bytes to ${path}")
+            }
+            if options.include_headers && !json_mode {
+                std.sys.Stdio.write_out("${resp.protocol} ${resp.status}\n")?
+                let header_lines = std.bytes.Bytes.new()
+                resp.headers.for_each { k, vals =>
+                    for v in vals {
+                        header_lines.push_str("${k}: ${v}\n")
+                    }
+                }
+                std.sys.Stdio.write_out(header_lines.view_of())?
+                std.sys.Stdio.write_out("\n")?
+            }
+            if json_mode {
+                let payload = JsonReplayOutput {
+                    ok: !failed_http,
+                    status: resp.status,
+                    protocol: resp.protocol.clone(),
+                    profile: profile_id,
+                    auto_profile: is_auto,
+                    url: safe_url,
+                    target: tls_client.redact_proxy_url(resp.target),
+                    elapsed_ms,
+                    bytes: resp_len,
+                    truncated: false,
+                    headers: clone_response_headers(resp.headers),
+                    body_encoding: "file",
+                    body: "",
+                    out_path: .Some(path.clone()),
+                }
+                std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+            }
+            if failed_http {
+                if !json_mode {
+                    std.sys.Stdio.eprintln("harun: HTTP error ${resp.status}")
+                }
+                return 22
+            }
+            return 0
+        }
+
+        if json_mode {
+            let (body_encoding, body_str, truncated) = encode_json_body(resp, options.max_bytes)
+            let payload = JsonReplayOutput {
+                ok: !failed_http,
+                status: resp.status,
+                protocol: resp.protocol.clone(),
+                profile: profile_id,
+                auto_profile: is_auto,
+                url: safe_url,
+                target: tls_client.redact_proxy_url(resp.target),
+                elapsed_ms,
+                bytes: resp_len,
+                truncated,
+                headers: clone_response_headers(resp.headers),
+                body_encoding,
+                body: body_str,
+                out_path: .None,
+            }
+            std.sys.Stdio.write_out("${std.json.encode(payload)}\n")?
+            return if failed_http { 22 } else { 0 }
+        }
+
+        if options.verbose {
+            std.sys.Stdio.eprintln("< ${resp.protocol} ${resp.status} (${elapsed_ms}ms, ${resp_len} bytes)")
+        }
+
+        if options.include_headers {
+            std.sys.Stdio.write_out("${resp.protocol} ${resp.status}\n")?
+            let header_lines = std.bytes.Bytes.new()
+            resp.headers.for_each { k, vals =>
+                for v in vals {
+                    header_lines.push_str("${k}: ${v}\n")
+                }
+            }
+            std.sys.Stdio.write_out(header_lines.view_of())?
+            std.sys.Stdio.write_out("\n")?
+        }
+
+        match options.max_bytes {
+            .Some(limit) => {
+                match resp.as_text() {
+                    .Some(txt) => {
+                        if txt.len() > limit {
+                            let cut = txt.floor_char_boundary(limit)
+                            std.sys.Stdio.write_out(txt[0..cut])?
+                        } else {
+                            std.sys.Stdio.write_out(txt)?
+                        }
+                    }
+                    .None => {
+                        let raw = resp.as_bytes()
+                        let cut = if raw.len > limit { limit } else { raw.len }
+                        std.sys.Stdio.write_out(raw[0..cut])?
+                    }
+                }
+            }
+            .None => {
+                std.sys.Stdio.write_out(resp.as_bytes())?
+            }
+        }
+
+        if failed_http {
+            std.sys.Stdio.eprintln("harun: HTTP error ${resp.status}")
+            return 22
+        }
+        0
+    } catch {
+        ParseError { message } => emit_error(json_mode, "parse_error", message, 2)
+        tls_client.Error { kind, message } => emit_error(json_mode, "tls_client(${kind})", message, 1)
+        std.sys.IoError { kind, .. } => emit_error(json_mode, "io_error", "${kind}", 1)
+    }
+}
