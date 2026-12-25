@@ -1,6 +1,6 @@
 Package {
     name: "harun"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "harun.main"
     src: "."
     caps: [.Random, .Stdio, .Fs, .Env, .Clock]
@@ -8,12 +8,12 @@ Package {
     deps: [
         Dep {
             name: "tls_client"
-            source: .Git { url: "https://github.com/ahmethacibalgil/blood-tls-client.git", tag: "v0.1.1", path: "core" }
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-tls-client.git", tag: "v0.2.1", path: "core" }
             caps: [.Random]
         }
         Dep {
             name: "tls_client.native"
-            source: .Git { url: "https://github.com/ahmethacibalgil/blood-tls-client.git", tag: "v0.1.1", path: "native" }
+            source: .Git { url: "https://github.com/ahmethacibalgil/blood-tls-client.git", tag: "v0.2.1", path: "native" }
             allow_ffi: true
             caps: [.Random]
         }

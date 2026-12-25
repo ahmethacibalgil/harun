@@ -77,7 +77,7 @@ test "parse_curl and to_request preserve raw Cookie header position, header_orde
     assert parsed.header_order[2] == "x-second"
 
     let req = to_request(move parsed, .Chrome154, .None, 12000, false)
-    assert req.without_cookie_jar
+    assert req.without_cookie_jar == .Some(true)
     assert req.cookies.is_empty()
     assert req.headers.get_view("cookie") == .Some("sid=a=b; raw=\"1,2\"; extra=yes")
     assert req.headers.get_view("Accept") == .Some("application/json")
@@ -86,7 +86,7 @@ test "parse_curl and to_request preserve raw Cookie header position, header_orde
     assert req.header_order[1] == "cookie"
     assert req.header_order[2] == "x-second"
     assert req.header_order[3] == "content-type"
-    assert req.timeout_ms == 12000
+    assert req.timeout_ms == .Some(12000)
 }
 
 test "parse_curl supports -XPOST, -u Basic Auth, --data-urlencode, -G query mode, and rejects unsupported @file / cookie jar file" {
@@ -95,8 +95,8 @@ test "parse_curl supports -XPOST, -u Basic Auth, --data-urlencode, -G query mode
     assert p_auth.method == .Put
     assert p_auth.follow_redirects
     let r_auth = to_request(move p_auth, .Firefox148, .Some("http://127.0.0.1:8080"), 5000, true)
-    assert !r_auth.without_cookie_jar
-    assert r_auth.response_as_bytes
+    assert r_auth.without_cookie_jar == .Some(false)
+    assert r_auth.response_as_bytes == .Some(true)
     assert r_auth.proxy_url == .Some("http://127.0.0.1:8080")
     assert r_auth.headers.get_view("authorization") == .Some("Basic YWxpY2U6czNjcjN0")
     assert r_auth.headers.get_view("Content-Type") == .Some("application/json")
@@ -178,7 +178,7 @@ test "replay_curl writes --out via MemFs, enforces --fail exit 22, and rejects i
     }
     let opts = RunOptions.default()
     opts.out_path = .Some("/out.png")
-    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs } {
+    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Random.Fixed } {
         let code = replay_curl("curl 'https://example.com/img.png'", opts)
         assert code == 0
         let written = std.sys.Fs.read("/out.png")?
@@ -198,7 +198,7 @@ test "replay_curl writes --out via MemFs, enforces --fail exit 22, and rejects i
     let fail_opts = RunOptions.default()
     fail_opts.fail_on_http_error = true
     fail_opts.out_path = .Some("/blocked.txt")
-    provide { tls_client.Transport.Fixed(move err_stub), std.sys.SystemStdio, std.sys.MemFs } {
+    provide { tls_client.Transport.Fixed(move err_stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Random.Fixed } {
         let code = replay_curl("curl 'https://example.com/blocked'", fail_opts)
         assert code == 22
     }
@@ -206,7 +206,7 @@ test "replay_curl writes --out via MemFs, enforces --fail exit 22, and rejects i
     let bad_prof_opts = RunOptions.default()
     bad_prof_opts.profile = "nonexistent_browser"
     let dummy = tls_client.Response { status: 200u16, protocol: "h2", body: .Text("ok") }
-    provide { tls_client.Transport.Fixed(move dummy), std.sys.SystemStdio, std.sys.MemFs } {
+    provide { tls_client.Transport.Fixed(move dummy), std.sys.SystemStdio, std.sys.MemFs, std.sys.Random.Fixed } {
         let code = replay_curl("curl 'https://example.com'", bad_prof_opts)
         assert code == 2
     }
@@ -274,7 +274,7 @@ test "agent features: --list-profiles, --dry-run --json redaction, --max-bytes, 
     let jopts = RunOptions.default()
     jopts.json_output = true
     jopts.max_bytes = .Some(10)
-    provide { tls_client.Transport.Fixed(move utf8_stub), std.sys.SystemStdio, std.sys.MemFs } {
+    provide { tls_client.Transport.Fixed(move utf8_stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Random.Fixed } {
         let code = replay_curl("curl 'https://example.com/tr'", jopts)
         assert code == 0
     }
@@ -395,7 +395,7 @@ test "run_matrix_audit end-to-end with Transport.Fixed, Clock.Fixed, MemFs, and 
     opts.out_path = .Some("/matrix-report.json")
     opts.matrix_policy = MatrixPolicy { expect_consistent: true, expect_block: .ExactStatus(403) }
 
-    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let rc = run_matrix_audit("curl 'https://u:pw@example.com/protected' -H 'Authorization: Bearer topsec' -H 'Cookie: sid=xyz'", opts, "chrome154,firefox148")
         assert rc == 0
         let report_bytes = std.sys.Fs.read("/matrix-report.json")?
@@ -415,7 +415,7 @@ test "run_matrix_audit end-to-end with Transport.Fixed, Clock.Fixed, MemFs, and 
     fail_opts.json_output = true
     fail_opts.out_path = .Some("/matrix-fail.json")
     fail_opts.matrix_policy = MatrixPolicy { expect_consistent: false, expect_block: .ExactStatus(403) }
-    provide { tls_client.Transport.Fixed(move ok_stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { tls_client.Transport.Fixed(move ok_stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let rc = run_matrix_audit("curl 'https://example.com/admin'", fail_opts, "chrome154,http1")
         assert rc == 23
     }
@@ -503,4 +503,119 @@ test "v0.2.1 fixes: Set-Cookie redaction in --json replay, bare URL, body WAF ch
     let saf_27 = adapt_parsed_for_target(ch_base, targets[1], true)
     assert (header_value_ci(saf_27.headers, "user-agent") ?? "").contains("Version/27.2")
     assert !has_header_name_ci(saf_27.headers, "sec-ch-ua-full-version-list")
+}
+
+test "v0.3.0: curl -F multipart parsing, MemFs file upload, and -d/-G conflict guards" {
+    let mp = parse_curl("curl 'https://httpbin.org/post' -F 'title=hello' -F 'avatar=@/pic.png;type=image/png;filename=me.png'")?
+    assert mp.method == .Post
+    assert mp.form_parts.len() == 2
+    assert !mp.form_parts[0].is_file && mp.form_parts[0].name == "title" && mp.form_parts[0].value == "hello"
+    assert mp.form_parts[1].is_file && mp.form_parts[1].filename == .Some("me.png") && mp.form_parts[1].content_type == .Some("image/png")
+
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let png_data: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8]
+        std.sys.Fs.write("/pic.png", png_data)?
+        let req = to_request_full(move mp, .Chrome154, .None, 10000, false)?
+        assert (req.headers.get_view("content-type") ?? "").starts_with("multipart/form-data; boundary=----blood-tls-")
+        match req.body {
+            .Some(.Bytes(bs)) => assert bs.len() > 40
+            _ => assert false
+        }
+
+        // Verify non-ASCII UTF-8 filename passes cleanly via blood-tls-client v0.2.1.
+        std.sys.Fs.write("/fatura_özet.pdf", [0x25u8, 0x50u8, 0x44u8, 0x46u8])?
+        let utf8_mp = parse_curl("curl 'https://httpbin.org/post' -F 'belge=@/fatura_özet.pdf'")?
+        let utf8_req = to_request_full(move utf8_mp, .Chrome154, .None, 10000, false)?
+        assert utf8_req.body is .Some(.Bytes(_))
+    }
+
+    let mix_d = try { let _ = parse_curl("curl 'https://example.com' -F 'a=1' -d 'b=2'")?; false } catch {
+        ParseError { message } => message.contains("cannot combine -F/--form with -d/--data")
+    }
+    assert mix_d
+}
+
+test "v0.3.0: --spoof-check evaluation (genuine pass, genuine baseline_blocked, and flag conflicts)" {
+    let conflict_p = try { let _ = parse_cli_args(["--spoof-check", "--profiles", "default"])?; false } catch {
+        ParseError { message } => message.contains("cannot combine --spoof-check")
+    }
+    assert conflict_p
+
+    let conflict_s = try { let _ = parse_cli_args(["--spoof-check", "-p", "chrome154"])?; false } catch {
+        ParseError { message } => message.contains("cannot combine --spoof-check")
+    }
+    assert conflict_s
+
+    // Genuine 200 + all 3 spoofs 403 -> caught 3/3, PASS under --expect-block 403.
+    let rows_good: Vec<MatrixRow> = [
+        MatrixRow { profile: "genuine_chrome", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0" },
+        MatrixRow { profile: "spoof_chrome_tls_firefox_ua", force_http1: false, ok: true, status: .Some(403), protocol: "HTTP/2.0" },
+        MatrixRow { profile: "spoof_http1_chrome_ua", force_http1: true, ok: true, status: .Some(403), protocol: "HTTP/1.1" },
+        MatrixRow { profile: "spoof_okhttp_tls_chrome_ua", force_http1: false, ok: true, status: .Some(403), protocol: "HTTP/2.0" },
+    ]
+    let (sum_good, ev_good) = evaluate_spoof_results(mut rows_good, .ExactStatus(403))
+    assert !sum_good.baseline_blocked && sum_good.caught_spoofs == 3 && sum_good.total_spoofs == 3
+    assert ev_good.passed
+    assert rows_good[1].spoof_caught == .Some(true)
+
+    // Genuine ALSO 403 -> baseline_blocked=true, NEVER claims spoof_caught, MUST FAIL with explicit message.
+    let rows_all_403: Vec<MatrixRow> = [
+        MatrixRow { profile: "genuine_chrome", force_http1: false, ok: true, status: .Some(403), protocol: "HTTP/2.0" },
+        MatrixRow { profile: "spoof_chrome_tls_firefox_ua", force_http1: false, ok: true, status: .Some(403), protocol: "HTTP/2.0" },
+        MatrixRow { profile: "spoof_http1_chrome_ua", force_http1: true, ok: true, status: .Some(403), protocol: "HTTP/1.1" },
+        MatrixRow { profile: "spoof_okhttp_tls_chrome_ua", force_http1: false, ok: true, status: .Some(403), protocol: "HTTP/2.0" },
+    ]
+    let (sum_blk, ev_blk) = evaluate_spoof_results(mut rows_all_403, .None)
+    assert sum_blk.baseline_blocked && sum_blk.caught_spoofs == 0
+    assert !ev_blk.passed
+    assert rows_all_403[1].spoof_caught == .Some(false)
+    assert ev_blk.violations[0].contains("genuine profile also blocked")
+}
+
+test "v0.3.0: --compare baseline diff (bidirectional WAF drift, auto-profiles, URL mismatch, --strict-protocol)" {
+    let base_rows: Vec<MatrixRow> = [
+        MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0", waf_challenge: .Some("cf-mitigated:challenge") },
+        MatrixRow { profile: "firefox_148", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0" },
+    ]
+    // Bidirectional WAF drift: chrome challenge DISAPPEARED (Some -> None), firefox downgraded H2 -> H1.
+    let cur_rows: Vec<MatrixRow> = [
+        MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0", waf_challenge: .None },
+        MatrixRow { profile: "firefox_148", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/1.1" },
+    ]
+    let d1 = compare_matrix_baseline("/base.json", base_rows, cur_rows, false)
+    assert d1.drifted
+    assert d1.protocol_downgraded
+    assert d1.missing_profiles.is_empty()
+
+    // Protocol downgrade alone: not drifted unless --strict-protocol.
+    let base_p: Vec<MatrixRow> = [MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0" }]
+    let cur_p: Vec<MatrixRow> = [MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/1.1" }]
+    let d_soft = compare_matrix_baseline("/base.json", base_p, cur_p, false)
+    assert !d_soft.drifted && d_soft.protocol_downgraded
+    let d_strict = compare_matrix_baseline("/base.json", base_p, cur_p, true)
+    assert d_strict.drifted && d_strict.protocol_downgraded
+
+    // End-to-end MemFs: save baseline -> compare auto-runs baseline profiles -> URL mismatch returns exit 2.
+    let stub = tls_client.Response { status: 200u16, protocol: "HTTP/2.0", body: .Text("ok") }
+    let save_opts = RunOptions.default()
+    save_opts.json_output = true
+    save_opts.out_path = .Some("/baseline.json")
+
+    let cmp_opts = RunOptions.default()
+    cmp_opts.json_output = true
+    cmp_opts.compare_path = .Some("/baseline.json")
+    cmp_opts.out_path = .Some("/cmp-out.json")
+
+    let mismatch_opts = RunOptions.default()
+    mismatch_opts.json_output = true
+    mismatch_opts.compare_path = .Some("/baseline.json")
+
+    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        assert run_matrix_audit("https://example.com/v1", save_opts, "chrome154,firefox148") == 0
+        assert run_matrix_audit("https://example.com/v1", cmp_opts, "") == 0
+        let cmp_txt = std.text.from_utf8_slice(std.sys.Fs.read("/cmp-out.json")?.view_of())?
+        assert cmp_txt.contains("\"drifted\":false")
+        assert cmp_txt.contains("\"firefox_148\"")
+        assert run_matrix_audit("https://example.com/other", mismatch_opts, "") == 2
+    }
 }

@@ -6,6 +6,15 @@ pub struct ParseError {
     pub message: str,
 }
 
+@derive(std.Eq, std.Show)
+pub struct FormPartSpec {
+    pub name: str,
+    pub value: str,
+    pub is_file: bool,
+    pub filename: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+}
+
 pub struct ParsedCurl {
     pub method: tls_client.Method,
     pub method_explicit: bool,
@@ -15,6 +24,7 @@ pub struct ParsedCurl {
     pub cookie_header: Option<str>,
     pub cookies: Vec<(str, str)>,
     pub body: Option<str>,
+    pub form_parts: Vec<FormPartSpec>,
     pub data_as_query: bool,
     pub basic_auth: Option<(str, str)>,
     pub proxy: Option<str>,
@@ -471,6 +481,48 @@ priv fn apply_user_flag(mut parsed: ParsedCurl, raw: str) {
     }
 }
 
+priv fn apply_form_part_flag(mut parsed: ParsedCurl, raw: str) fails { ParseError } {
+    let (name_raw, rest) = match split_once(raw, '=') {
+        .Some((k, v)) => (k, v)
+        .None => fail ParseError { message: "invalid -F/--form value (expected 'name=value' or 'name=@file'): ${raw}" }
+    }
+    let name = trim_ascii(name_raw)
+    if name.is_empty() {
+        fail ParseError { message: "invalid -F/--form value (empty field name): ${raw}" }
+    }
+    let segs = rest.split(";")
+    let first_val = if segs.is_empty() { "" } else { segs[0].clone() }
+    let (is_file, value): (bool, str) = if first_val.starts_with("@") && first_val.len() > 1 {
+        (true, first_val[1..first_val.len()].clone())
+    } else {
+        (false, first_val)
+    }
+    let filename: Option<str> = .None
+    let content_type: Option<str> = .None
+    for i in 1..segs.len() {
+        let param = trim_ascii(segs[i])
+        if split_once(param, '=') is .Some((pk, pv)) {
+            let pkl = ascii_lower(trim_ascii(pk))
+            let pvv = trim_ascii(pv)
+            if pkl == "type" && !pvv.is_empty() {
+                content_type = .Some(pvv)
+            } else if pkl == "filename" && !pvv.is_empty() {
+                filename = .Some(pvv)
+            }
+        }
+    }
+    parsed.form_parts.push(FormPartSpec {
+        name,
+        value,
+        is_file,
+        filename,
+        content_type,
+    })
+    if !parsed.method_explicit && !parsed.data_as_query {
+        parsed.method = .Post
+    }
+}
+
 /// Applies a single flag (long or short) and its value when supplied via `=` or attached short form.
 priv fn apply_long_or_short_kv(mut parsed: ParsedCurl, flag: str, val: str) -> bool fails { ParseError } {
     match flag {
@@ -485,6 +537,10 @@ priv fn apply_long_or_short_kv(mut parsed: ParsedCurl, flag: str, val: str) -> b
         }
         "-b" | "--cookie" => {
             apply_cookie_flag(mut parsed, val)?
+            true
+        }
+        "-F" | "--form" => {
+            apply_form_part_flag(mut parsed, val)?
             true
         }
         "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => {
@@ -551,6 +607,7 @@ pub fn parse_curl(input: str) -> ParsedCurl fails { ParseError } {
             cookie_header: .None,
             cookies: [],
             body: .None,
+            form_parts: [],
             data_as_query: false,
             basic_auth: .None,
             proxy: .None,
@@ -574,6 +631,7 @@ pub fn parse_curl(input: str) -> ParsedCurl fails { ParseError } {
         cookie_header: .None,
         cookies: [],
         body: .None,
+        form_parts: [],
         data_as_query: false,
         basic_auth: .None,
         proxy: .None,
@@ -623,6 +681,10 @@ pub fn parse_curl(input: str) -> ParsedCurl fails { ParseError } {
                 let _ = apply_long_or_short_kv(mut parsed, tok, v)?
             }
             "-b" | "--cookie" => {
+                let v = take_next(tokens, mut i, tok)?
+                let _ = apply_long_or_short_kv(mut parsed, tok, v)?
+            }
+            "-F" | "--form" => {
                 let v = take_next(tokens, mut i, tok)?
                 let _ = apply_long_or_short_kv(mut parsed, tok, v)?
             }
@@ -712,6 +774,13 @@ pub fn parse_curl(input: str) -> ParsedCurl fails { ParseError } {
         parsed.url = "http://${parsed.url}"
     }
 
+    if !parsed.form_parts.is_empty() && parsed.body is .Some(_) {
+        fail ParseError { message: "cannot combine -F/--form with -d/--data" }
+    }
+    if !parsed.form_parts.is_empty() && parsed.data_as_query {
+        fail ParseError { message: "cannot combine -F/--form with -G/--get" }
+    }
+
     if parsed.data_as_query {
         if parsed.body is .Some(q) {
             parsed.url = append_raw_query(parsed.url, q)
@@ -785,4 +854,80 @@ pub fn to_request(move parsed: ParsedCurl, profile: tls_client.Profile, proxy_ov
         }
     }
     req
+}
+
+priv fn basename_of_path(path: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(pos) => if pos + 1 < path.len() { path[pos + 1..path.len()].clone() } else { "file" }
+        .None => if path.is_empty() { "file" } else { path.clone() }
+    }
+}
+
+priv fn infer_mime_type(filename: str) -> str {
+    let low = ascii_lower(filename)
+    if low.ends_with(".png") { "image/png" }
+    else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" }
+    else if low.ends_with(".gif") { "image/gif" }
+    else if low.ends_with(".webp") { "image/webp" }
+    else if low.ends_with(".json") { "application/json" }
+    else if low.ends_with(".txt") || low.ends_with(".csv") { "text/plain" }
+    else if low.ends_with(".html") || low.ends_with(".htm") { "text/html" }
+    else if low.ends_with(".pdf") { "application/pdf" }
+    else { "application/octet-stream" }
+}
+
+/// Loads any `@path` files via `std.sys.Fs` and constructs `tls_client.MultipartPart` items.
+pub fn build_multipart_parts(specs: Vec<FormPartSpec>) -> Vec<tls_client.MultipartPart> needs { std.sys.Fs } fails { ParseError } {
+    let parts: Vec<tls_client.MultipartPart> = []
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        if spec.is_file {
+            let data = try { std.sys.Fs.read(spec.value)? } catch {
+                std.sys.IoError { kind, .. } => fail ParseError { message: "failed to read multipart file '${spec.value}': ${kind}" }
+            }
+            let fname = match spec.filename {
+                .Some(f) => f.clone()
+                .None => basename_of_path(spec.value)
+            }
+            let ct = match spec.content_type {
+                .Some(c) => c.clone()
+                .None => infer_mime_type(fname)
+            }
+            parts.push(tls_client.MultipartPart.file(spec.name, fname, ct, move data))
+        } else {
+            match spec.content_type {
+                .Some(ct) => {
+                    parts.push(tls_client.MultipartPart {
+                        name: spec.name.clone(),
+                        filename: spec.filename.clone(),
+                        content_type: .Some(ct.clone()),
+                        data: std.bytes.of_str(spec.value),
+                    })
+                }
+                .None => {
+                    parts.push(tls_client.MultipartPart.text(spec.name, spec.value))
+                }
+            }
+        }
+    }
+    parts
+}
+
+/// Converts a `ParsedCurl` into a `tls_client.Request`, encoding `-F/--form` via `blood-tls-client`'s
+/// `Request.with_multipart_body` when multipart parts are present.
+pub fn to_request_full(move parsed: ParsedCurl, profile: tls_client.Profile, proxy_override: Option<str>, timeout_ms: u64, as_bytes: bool) -> tls_client.Request needs { std.sys.Fs, std.sys.Random } fails { ParseError, tls_client.Error } {
+    if parsed.form_parts.is_empty() {
+        return to_request(move parsed, profile, proxy_override, timeout_ms, as_bytes)
+    }
+    let parts = build_multipart_parts(parsed.form_parts)?
+    push_header_order_unique(mut parsed.header_order, "content-type")
+    let base_req = to_request(move parsed, profile, proxy_override, timeout_ms, as_bytes)
+    base_req.with_multipart_body(move parts)?
 }

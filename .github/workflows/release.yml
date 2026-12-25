@@ -10,7 +10,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.23"
-  TLS_CLIENT_REF: "4b5ffb002112057b4e4a23a767c3caa001cf3061"
+  TLS_CLIENT_REF: "ed91fcb4346d24dc4a51eec0ee05539d66e1b755"
 
 jobs:
   build:

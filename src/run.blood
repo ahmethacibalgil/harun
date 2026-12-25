@@ -4,6 +4,9 @@ namespace harun
 pub struct RunOptions {
     pub profile: str,
     pub profiles_spec: Option<str>,
+    pub spoof_check: bool,
+    pub compare_path: Option<str>,
+    pub strict_protocol: bool,
     pub keep_ua: bool,
     pub delay_ms: u64,
     pub matrix_policy: MatrixPolicy,
@@ -25,6 +28,9 @@ pub fn RunOptions.default() -> RunOptions {
     RunOptions {
         profile: "auto",
         profiles_spec: .None,
+        spoof_check: false,
+        compare_path: .None,
+        strict_protocol: false,
         keep_ua: false,
         delay_ms: 0,
         matrix_policy: MatrixPolicy.none(),
@@ -56,6 +62,7 @@ priv struct JsonDryRunOutput {
     cookie_count: u64,
     has_body: bool,
     body_bytes: u64,
+    multipart_parts: u64,
     follow_redirects: bool,
     insecure: bool,
     force_http1: bool,
@@ -201,8 +208,9 @@ priv fn format_dry_run_json(parsed: ParsedCurl, profile_id: str, auto_profile: b
         headers: hdr_map,
         header_order: order_copy,
         cookie_count: parsed.cookies.len(),
-        has_body: parsed.body is .Some(_),
+        has_body: parsed.body is .Some(_) || !parsed.form_parts.is_empty(),
         body_bytes,
+        multipart_parts: parsed.form_parts.len(),
         follow_redirects: parsed.follow_redirects,
         insecure: parsed.insecure,
         force_http1: parsed.force_http1,
@@ -243,7 +251,7 @@ priv fn encode_json_body(resp: tls_client.Response, max_bytes: Option<u64>) -> (
     }
 }
 
-pub fn replay_curl(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs } {
+pub fn replay_curl(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs, std.sys.Random } {
     let json_mode = options.json_output
     try {
         let parsed = parse_curl(raw_curl)?
@@ -263,15 +271,15 @@ pub fn replay_curl(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.
             } else {
                 let header_count = parsed.headers.len() + if parsed.cookie_header is .Some(_) { 1 } else { 0 }
                 let cookie_count = parsed.cookies.len()
-                let has_body = parsed.body is .Some(_)
-                let out_line = "method=${method_str} url=${safe_url} profile=${profile_id}${auto_tag} headers=${header_count} cookies=${cookie_count} has_body=${has_body}\n"
+                let has_body = parsed.body is .Some(_) || !parsed.form_parts.is_empty()
+                let out_line = "method=${method_str} url=${safe_url} profile=${profile_id}${auto_tag} headers=${header_count} cookies=${cookie_count} has_body=${has_body} multipart_parts=${parsed.form_parts.len()}\n"
                 std.sys.Stdio.write_out(out_line)?
             }
             return 0
         }
 
         let as_bytes = options.raw_bytes || options.out_path is .Some(_)
-        let req = to_request(move parsed, profile, options.proxy, options.timeout_ms, as_bytes)
+        let req = to_request_full(move parsed, profile, options.proxy, options.timeout_ms, as_bytes)?
 
         if options.verbose && !json_mode {
             std.sys.Stdio.eprintln("> ${method_str} ${safe_url} (profile=${profile_id}${auto_tag})")

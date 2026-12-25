@@ -39,7 +39,33 @@ pub struct MatrixRow {
     @std.Json(omit_empty: true) pub redirect_target: Option<str> = .None,
     @std.Json(omit_empty: true) pub waf_challenge: Option<str> = .None,
     pub waf_headers: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true) pub spoof_caught: Option<bool> = .None,
     @std.Json(omit_empty: true) pub error: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct BaselineDiff {
+    pub baseline_path: str,
+    pub drifted: bool,
+    pub protocol_downgraded: bool,
+    pub missing_profiles: Vec<str>,
+    pub changes: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SpoofSummary {
+    pub baseline_profile: str,
+    pub baseline_blocked: bool,
+    pub total_spoofs: u64,
+    pub caught_spoofs: u64,
+}
+
+@derive(std.Json)
+priv struct BaselineFile {
+    mode: str = "matrix",
+    method: str,
+    url: str,
+    results: Vec<MatrixRow>,
 }
 
 @derive(std.Json)
@@ -86,6 +112,8 @@ priv struct JsonMatrixReport {
     delay_ms: u64,
     request_headers: Map<str, str>,
     policy: MatrixEvaluation,
+    @std.Json(omit_empty: true) spoof: Option<SpoofSummary> = .None,
+    @std.Json(omit_empty: true) baseline_diff: Option<BaselineDiff> = .None,
     results: Vec<MatrixRow>,
 }
 
@@ -249,6 +277,7 @@ priv fn clone_parsed_curl(p: ParsedCurl) -> ParsedCurl {
     let hdrs: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in p.headers]
     let order: Vec<str> = [h.clone() for h in p.header_order]
     let cookies: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in p.cookies]
+    let forms: Vec<FormPartSpec> = [f.clone() for f in p.form_parts]
     let auth: Option<(str, str)> = match p.basic_auth {
         .Some((u, pw)) => .Some((u.clone(), pw.clone()))
         .None => .None
@@ -262,6 +291,7 @@ priv fn clone_parsed_curl(p: ParsedCurl) -> ParsedCurl {
         cookie_header: p.cookie_header.clone(),
         cookies,
         body: p.body.clone(),
+        form_parts: forms,
         data_as_query: p.data_as_query,
         basic_auth: auth,
         proxy: p.proxy.clone(),
@@ -646,16 +676,114 @@ priv fn pad_right(s: str, width: u64) -> str {
     out
 }
 
-priv fn format_matrix_table(method_str: str, safe_url: str, adapt_ua: bool, results: Vec<MatrixRow>, eval: MatrixEvaluation) -> str {
+priv fn proto_rank(proto: str) -> u64 {
+    let low = ascii_lower(proto)
+    if low.contains("3") { 3 }
+    else if low.contains("2") { 2 }
+    else if low.contains("1") { 1 }
+    else { 0 }
+}
+
+priv fn find_row_by_profile(rows: Vec<MatrixRow>, label: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].profile == label {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compares `current` matrix results against a loaded `baseline` JSON report.
+/// Detects bidirectional WAF challenge drift (`None -> Some` and `Some -> None`), status changes,
+/// redirect drift, missing baseline profiles, and protocol downgrades (`--strict-protocol`).
+pub fn compare_matrix_baseline(baseline_path: str, baseline_rows: Vec<MatrixRow>, current: Vec<MatrixRow>, strict_protocol: bool) -> BaselineDiff {
+    let changes: Vec<str> = []
+    let missing_profiles: Vec<str> = []
+    let drifted = false
+    let protocol_downgraded = false
+
+    for i in 0..baseline_rows.len() {
+        let base = baseline_rows[i]
+        match find_row_by_profile(current, base.profile) {
+            .None => {
+                missing_profiles.push(base.profile.clone())
+                changes.push("${base.profile}: missing from current run")
+                drifted = true
+            }
+            .Some(idx) => {
+                let cur = current[idx]
+                if base.status != cur.status {
+                    let bs = match base.status { .Some(s) => "${s}", .None => "err" }
+                    let cs = match cur.status { .Some(s) => "${s}", .None => "err" }
+                    changes.push("${base.profile}: status ${bs} -> ${cs}")
+                    drifted = true
+                }
+                if base.waf_challenge != cur.waf_challenge {
+                    let bw = base.waf_challenge ?? "none"
+                    let cw = cur.waf_challenge ?? "none"
+                    changes.push("${base.profile}: waf_challenge ${bw} -> ${cw}")
+                    drifted = true
+                }
+                if base.redirect_target != cur.redirect_target {
+                    let br = base.redirect_target ?? "none"
+                    let cr = cur.redirect_target ?? "none"
+                    changes.push("${base.profile}: redirect_target ${br} -> ${cr}")
+                    drifted = true
+                }
+                let brank = proto_rank(base.protocol)
+                let crank = proto_rank(cur.protocol)
+                if brank > 0 && crank > 0 && crank < brank {
+                    protocol_downgraded = true
+                    changes.push("${base.profile}: protocol downgraded ${base.protocol} -> ${cur.protocol}")
+                    if strict_protocol {
+                        drifted = true
+                    }
+                }
+            }
+        }
+    }
+
+    BaselineDiff {
+        baseline_path: baseline_path.clone(),
+        drifted,
+        protocol_downgraded,
+        missing_profiles,
+        changes,
+    }
+}
+
+priv fn load_baseline_file(path: str, expected_method: str, expected_url: str) -> BaselineFile needs { std.sys.Fs } fails { ParseError } {
+    let raw_bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail ParseError { message: "failed to read baseline file '${path}': ${kind}" }
+    }
+    let raw_str = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch {
+        std.Malformed { .. } => fail ParseError { message: "baseline file '${path}' is not valid UTF-8" }
+    }
+    let baseline = try { std.json.decode<BaselineFile>(raw_str)? } catch {
+        std.json.Bad { at, .. } => fail ParseError { message: "invalid baseline JSON in '${path}' at byte ${at}" }
+    }
+    if baseline.results.is_empty() {
+        fail ParseError { message: "baseline file '${path}' contains no profile results" }
+    }
+    if baseline.method != expected_method || baseline.url != expected_url {
+        fail ParseError { message: "baseline mismatch: '${path}' is for '${baseline.method} ${baseline.url}', current request is '${expected_method} ${expected_url}'" }
+    }
+    baseline
+}
+
+priv fn format_matrix_table(method_str: str, safe_url: str, adapt_ua: bool, results: Vec<MatrixRow>, eval: MatrixEvaluation, spoof: Option<SpoofSummary>, diff: Option<BaselineDiff>) -> str {
     let ua_mode = if adapt_ua { "adapt-ua" } else { "keep-ua" }
     let out: str = "matrix: ${method_str} ${safe_url} (${ua_mode}, policy=${eval.policy})\n"
-    out.push("PROFILE               STATUS  PROTO     TIME    BYTES   BLAKE3        SIGNALS\n")
+    out.push("PROFILE                      STATUS  PROTO     TIME    BYTES   BLAKE3        SIGNALS\n")
     for i in 0..results.len() {
         let r = results[i]
         let st = match r.status { .Some(s) => "${s}", .None => "ERR" }
         let proto = if r.protocol.is_empty() { "-" } else { r.protocol.clone() }
         let hash12 = if r.body_blake3.len() >= 12 { r.body_blake3[0..12].clone() } else if r.body_blake3.is_empty() { "-" } else { r.body_blake3.clone() }
         let notes: Vec<str> = []
+        if r.spoof_caught is .Some(caught) {
+            notes.push("spoof_caught=${caught}")
+        }
         if r.error is .Some(e) {
             notes.push("error=${e}")
         }
@@ -669,13 +797,22 @@ priv fn format_matrix_table(method_str: str, safe_url: str, adapt_ua: bool, resu
             notes.push("server=${srv}")
         }
         let sig = if notes.is_empty() { "-" } else { std.text.join(notes, " ") }
-        let p_col = pad_right(r.profile, 22)
+        let p_col = pad_right(r.profile, 29)
         let s_col = pad_right(st, 8)
         let pr_col = pad_right(proto, 10)
         let t_col = pad_right("${r.elapsed_ms}ms", 8)
         let b_col = pad_right("${r.bytes}B", 8)
         let h_col = pad_right(hash12, 14)
         out.push("${p_col}${s_col}${pr_col}${t_col}${b_col}${h_col}${sig}\n")
+    }
+    if spoof is .Some(sp) {
+        out.push("spoof: baseline=${sp.baseline_profile} baseline_blocked=${sp.baseline_blocked} caught=${sp.caught_spoofs}/${sp.total_spoofs}\n")
+    }
+    if diff is .Some(df) {
+        out.push("baseline_diff: path=${df.baseline_path} drifted=${df.drifted} protocol_downgraded=${df.protocol_downgraded}\n")
+        for i in 0..df.changes.len() {
+            out.push("  ~ ${df.changes[i]}\n")
+        }
     }
     if eval.passed {
         out.push("policy: PASS (consistent_status=${eval.consistent_status} unique_hashes=${eval.unique_body_hashes})\n")
@@ -688,17 +825,304 @@ priv fn format_matrix_table(method_str: str, safe_url: str, adapt_ua: bool, resu
     out
 }
 
-/// Runs a profile matrix audit across all requested targets and applies policy assertions.
-pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+/// Evaluates the 4-way `--spoof-check` results (row 0 = `genuine_chrome`, rows 1..3 = spoofs).
+/// If `genuine_chrome` is itself blocked (`baseline_blocked`), marks all `spoof_caught = false`
+/// and fails policy with an explicit `"genuine profile also blocked"` violation.
+pub fn evaluate_spoof_results(mut results: Vec<MatrixRow>, expect_block: BlockExpectation) -> (SpoofSummary, MatrixEvaluation) {
+    let violations: Vec<str> = []
+    let hashes: Set<str> = Set.new()
+    for i in 0..results.len() {
+        if !results[i].body_blake3.is_empty() {
+            let _ = hashes.insert(results[i].body_blake3.clone())
+        }
+    }
+
+    if results.is_empty() {
+        let sp = SpoofSummary { baseline_profile: "genuine_chrome", baseline_blocked: true, total_spoofs: 0, caught_spoofs: 0 }
+        let ev = MatrixEvaluation {
+            passed: false,
+            policy: "spoof_check",
+            violations: ["no spoof check results"],
+            consistent_status: false,
+            consistent_redirects: true,
+            consistent_waf_challenge: true,
+            unique_body_hashes: 0,
+        }
+        return (sp, ev)
+    }
+
+    let genuine_profile = results[0].profile.clone()
+    let genuine_status = results[0].status
+    let genuine_waf = results[0].waf_challenge.clone()
+    let genuine_blocked = !results[0].ok || is_any_block_row(results[0])
+    let caught_count: u64 = 0
+    let total_spoofs: u64 = if results.len() > 1 { results.len() - 1 } else { 0 }
+
+    if genuine_blocked {
+        let gst = match genuine_status { .Some(s) => "${s}", .None => "err" }
+        let gwaf = genuine_waf ?? "none"
+        violations.push("genuine profile also blocked (profile=${genuine_profile}, status=${gst}, waf=${gwaf})")
+        for i in 1..results.len() {
+            results[i].spoof_caught = .Some(false)
+        }
+    } else {
+        for i in 1..results.len() {
+            let r_ok = results[i].ok
+            let r_status = results[i].status
+            let r_waf = results[i].waf_challenge.clone()
+            let r_profile = results[i].profile.clone()
+            let r_any_block = is_any_block_row(results[i])
+            let caught = match expect_block {
+                .ExactStatus(code) => r_ok && r_status == .Some(code)
+                .AnyBlock => r_ok && r_any_block
+                .None => r_ok && (r_any_block || r_status != genuine_status || r_waf != genuine_waf)
+            }
+            results[i].spoof_caught = .Some(caught)
+            if caught {
+                caught_count = caught_count + 1
+            } else if !(expect_block is .None) {
+                let st = match r_status { .Some(s) => "${s}", .None => "err" }
+                violations.push("spoof '${r_profile}' was not blocked (got status=${st})")
+            }
+        }
+    }
+
+    let pol_name = match expect_block {
+        .None => "spoof_check"
+        .AnyBlock => "spoof_check+expect_block(any)"
+        .ExactStatus(c) => "spoof_check+expect_block(${c})"
+    }
+
+    let summary = SpoofSummary {
+        baseline_profile: genuine_profile,
+        baseline_blocked: genuine_blocked,
+        total_spoofs,
+        caught_spoofs: caught_count,
+    }
+    let eval = MatrixEvaluation {
+        passed: violations.is_empty(),
+        policy: pol_name,
+        violations,
+        consistent_status: !genuine_blocked && caught_count == 0,
+        consistent_redirects: true,
+        consistent_waf_challenge: !genuine_blocked && caught_count == 0,
+        unique_body_hashes: hashes.len(),
+    }
+    (summary, eval)
+}
+
+priv struct SpoofTargetSpec {
+    label: str,
+    tls_profile: tls_client.Profile,
+    force_http1: bool,
+    ua_profile: tls_client.Profile,
+}
+
+priv fn default_spoof_targets() -> Vec<SpoofTargetSpec> {
+    [
+        SpoofTargetSpec { label: "genuine_chrome", tls_profile: .Chrome154, force_http1: false, ua_profile: .Chrome154 },
+        SpoofTargetSpec { label: "spoof_chrome_tls_firefox_ua", tls_profile: .Chrome154, force_http1: false, ua_profile: .Firefox148 },
+        SpoofTargetSpec { label: "spoof_http1_chrome_ua", tls_profile: .Chrome154, force_http1: true, ua_profile: .Chrome154 },
+        SpoofTargetSpec { label: "spoof_okhttp_tls_chrome_ua", tls_profile: .OkHttp4Android13, force_http1: false, ua_profile: .Chrome154 },
+    ]
+}
+
+priv fn adapt_for_spoof_spec(base: ParsedCurl, spec: SpoofTargetSpec) -> ParsedCurl {
+    let fake_target = MatrixTarget { label: spec.label.clone(), profile: spec.ua_profile.clone(), force_http1: spec.force_http1 }
+    let adapted = adapt_parsed_for_target(base, fake_target, true)
+    // Ensure Chrome Client Hints exist on Chromium-UA spoof targets for realistic spoof testing.
+    if is_chromium_profile(spec.ua_profile) {
+        if default_sec_ch_ua_for_profile(spec.ua_profile) is .Some(ch) {
+            push_header(mut adapted, "sec-ch-ua", ch)
+        }
+    }
+    adapted
+}
+
+/// Runs the 4-way `--spoof-check` WAF spoof detection matrix.
+pub fn run_spoof_check(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let json_mode = options.json_output
     try {
         let parsed = parse_curl(raw_curl)?
         apply_header_overrides(mut parsed, options.header_overrides)
-        let targets = parse_matrix_profiles(profiles_spec)?
-        let adapt_ua = !options.keep_ua
+        let specs = default_spoof_targets()
         let method_str = parsed.method.as_str()
         let safe_url = if options.show_secrets { parsed.url.clone() } else { tls_client.redact_proxy_url(parsed.url) }
         let redacted_req_headers = build_redacted_request_headers(parsed, options.show_secrets)
+
+        if options.dry_run {
+            let plan_rows: Vec<JsonMatrixPlanRow> = []
+            for i in 0..specs.len() {
+                let s = specs[i]
+                let adapted = adapt_for_spoof_spec(parsed, s)
+                plan_rows.push(JsonMatrixPlanRow {
+                    profile: s.label.clone(),
+                    force_http1: s.force_http1,
+                    user_agent: header_value_ci(adapted.headers, "user-agent") ?? "",
+                    sec_ch_ua_present: has_header_name_ci(adapted.headers, "sec-ch-ua"),
+                })
+            }
+            if json_mode {
+                let report = JsonMatrixDryRunReport {
+                    ok: true,
+                    dry_run: true,
+                    mode: "spoof_check_dry_run",
+                    method: method_str,
+                    url: safe_url,
+                    adapt_ua: true,
+                    delay_ms: options.delay_ms,
+                    headers: redacted_req_headers,
+                    cookie_count: parsed.cookies.len(),
+                    has_body: parsed.body is .Some(_) || !parsed.form_parts.is_empty(),
+                    targets: plan_rows,
+                }
+                std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            } else {
+                let names: Vec<str> = [s.label.clone() for s in specs]
+                std.sys.Stdio.write_out("spoof-check dry-run: ${method_str} ${safe_url} targets=[${std.text.join(names, ", ")}] delay_ms=${options.delay_ms}\n")?
+            }
+            return 0
+        }
+
+        let results: Vec<MatrixRow> = []
+        let any_ok = false
+        for i in 0..specs.len() {
+            if i > 0 && options.delay_ms > 0 {
+                std.time.sleep(std.time.millis(options.delay_ms.to_i64()))
+            }
+            let spec = specs[i]
+            let adapted = adapt_for_spoof_spec(parsed, spec)
+            let req_url = adapted.url.clone()
+            let req = to_request_full(move adapted, spec.tls_profile, options.proxy, options.timeout_ms, true)?
+
+            if options.verbose && !json_mode {
+                std.sys.Stdio.eprintln("> [${spec.label}] ${method_str} ${safe_url}")
+            }
+
+            let start_ns = std.perf.now_ns()
+            let send_res = try tls_client.send(req)
+            let end_ns = std.perf.now_ns()
+            let elapsed_ms: u64 = if end_ns >= start_ns { (end_ns - start_ns) / 1000000 } else { 0 }
+
+            match send_res {
+                .Ok(resp) => {
+                    any_ok = true
+                    let raw_bytes = resp.as_bytes()
+                    let body_blake3 = std.enc.hex_32(std.hash.blake3(raw_bytes))
+                    let (waf_headers, waf_challenge, redirect_target) = extract_waf_signals(resp, req_url)
+                    if options.verbose && !json_mode {
+                        std.sys.Stdio.eprintln("< [${spec.label}] ${resp.protocol} ${resp.status} (${elapsed_ms}ms, ${raw_bytes.len} bytes)")
+                    }
+                    results.push(MatrixRow {
+                        profile: spec.label.clone(),
+                        force_http1: spec.force_http1,
+                        ok: true,
+                        status: .Some(resp.status),
+                        protocol: resp.protocol.clone(),
+                        elapsed_ms,
+                        bytes: raw_bytes.len,
+                        body_blake3,
+                        redirect_target,
+                        waf_challenge,
+                        waf_headers,
+                        error: .None,
+                    })
+                }
+                .Err(tls_client.Error { kind, message }) => {
+                    if options.verbose && !json_mode {
+                        std.sys.Stdio.eprintln("! [${spec.label}] ${kind}: ${message}")
+                    }
+                    results.push(MatrixRow {
+                        profile: spec.label.clone(),
+                        force_http1: spec.force_http1,
+                        ok: false,
+                        elapsed_ms,
+                        error: .Some("${kind}: ${message}"),
+                    })
+                }
+            }
+        }
+
+        let (spoof_summary, eval) = evaluate_spoof_results(mut results, options.matrix_policy.expect_block)
+        let policy_passed = eval.passed
+        let report_ok = policy_passed && any_ok
+
+        let rendered: str = if json_mode {
+            let report = JsonMatrixReport {
+                ok: report_ok,
+                mode: "spoof_check",
+                method: method_str,
+                url: safe_url,
+                adapt_ua: true,
+                delay_ms: options.delay_ms,
+                request_headers: redacted_req_headers,
+                policy: eval,
+                spoof: .Some(spoof_summary),
+                baseline_diff: .None,
+                results,
+            }
+            "${std.json.encode(report)}\n"
+        } else {
+            format_matrix_table(method_str, safe_url, true, results, eval, .Some(spoof_summary), .None)
+        }
+
+        match options.out_path {
+            .Some(path) => {
+                std.sys.Fs.write(path, std.bytes.of_str(rendered))?
+                if json_mode {
+                    std.sys.Stdio.write_out(rendered)?
+                } else if options.verbose {
+                    std.sys.Stdio.eprintln("saved spoof-check report to ${path}")
+                }
+            }
+            .None => {
+                std.sys.Stdio.write_out(rendered)?
+            }
+        }
+
+        if !policy_passed {
+            return 23
+        }
+        if !any_ok {
+            return 1
+        }
+        0
+    } catch {
+        ParseError { message } => emit_error(json_mode, "parse_error", message, 2)
+        tls_client.Error { kind, message } => emit_error(json_mode, "tls_client(${kind})", message, 1)
+        std.sys.IoError { kind, .. } => emit_error(json_mode, "io_error", "${kind}", 1)
+    }
+}
+
+/// Runs a profile matrix audit across all requested targets and applies policy + baseline diff checks.
+pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let json_mode = options.json_output
+    try {
+        let parsed = parse_curl(raw_curl)?
+        apply_header_overrides(mut parsed, options.header_overrides)
+        let adapt_ua = !options.keep_ua
+        let method_str = parsed.method.as_str()
+        let safe_url = if options.show_secrets { parsed.url.clone() } else { tls_client.redact_proxy_url(parsed.url) }
+        let canonical_url = tls_client.redact_proxy_url(parsed.url)
+        let redacted_req_headers = build_redacted_request_headers(parsed, options.show_secrets)
+
+        let baseline_loaded: Option<BaselineFile> = match options.compare_path {
+            .Some(bpath) => .Some(load_baseline_file(bpath, method_str, canonical_url)?)
+            .None => .None
+        }
+
+        let effective_spec: str = if !trim_ascii(profiles_spec).is_empty() {
+            profiles_spec.clone()
+        } else {
+            match baseline_loaded {
+                .Some(bf) => {
+                    let labels: Vec<str> = [r.profile.clone() for r in bf.results]
+                    std.text.join(labels, ",")
+                }
+                .None => "default"
+            }
+        }
+        let targets = parse_matrix_profiles(effective_spec)?
 
         if options.dry_run {
             let plan_rows: Vec<JsonMatrixPlanRow> = []
@@ -725,7 +1149,7 @@ pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) 
                     delay_ms: options.delay_ms,
                     headers: redacted_req_headers,
                     cookie_count: parsed.cookies.len(),
-                    has_body: parsed.body is .Some(_),
+                    has_body: parsed.body is .Some(_) || !parsed.form_parts.is_empty(),
                     targets: plan_rows,
                 }
                 std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
@@ -745,7 +1169,7 @@ pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) 
             let target = targets[i]
             let adapted = adapt_parsed_for_target(parsed, target, adapt_ua)
             let req_url = adapted.url.clone()
-            let req = to_request(move adapted, target.profile, options.proxy, options.timeout_ms, true)
+            let req = to_request_full(move adapted, target.profile, options.proxy, options.timeout_ms, true)?
 
             if options.verbose && !json_mode {
                 std.sys.Stdio.eprintln("> [${target.label}] ${method_str} ${safe_url}")
@@ -796,8 +1220,30 @@ pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) 
         }
 
         let eval = evaluate_matrix_policy(results, options.matrix_policy)
+        let baseline_diff: Option<BaselineDiff> = match baseline_loaded {
+            .Some(bf) => {
+                let bpath = options.compare_path ?? ""
+                let diff = compare_matrix_baseline(bpath, bf.results, results, options.strict_protocol)
+                if diff.drifted {
+                    eval.passed = false
+                    for j in 0..diff.changes.len() {
+                        eval.violations.push("baseline drift: ${diff.changes[j]}")
+                    }
+                }
+                if eval.policy == "audit_only" {
+                    eval.policy = "compare_baseline"
+                } else {
+                    eval.policy = "${eval.policy}+compare_baseline"
+                }
+                .Some(move diff)
+            }
+            .None => .None
+        }
+
         let policy_passed = eval.passed
-        let has_policy = options.matrix_policy.expect_consistent || !(options.matrix_policy.expect_block is .None)
+        let has_policy = options.matrix_policy.expect_consistent
+            || !(options.matrix_policy.expect_block is .None)
+            || options.compare_path is .Some(_)
         let report_ok = policy_passed && any_ok
 
         let rendered: str = if json_mode {
@@ -810,11 +1256,13 @@ pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) 
                 delay_ms: options.delay_ms,
                 request_headers: redacted_req_headers,
                 policy: eval,
+                spoof: .None,
+                baseline_diff,
                 results,
             }
             "${std.json.encode(report)}\n"
         } else {
-            format_matrix_table(method_str, safe_url, adapt_ua, results, eval)
+            format_matrix_table(method_str, safe_url, adapt_ua, results, eval, .None, baseline_diff)
         }
 
         match options.out_path {
@@ -840,6 +1288,7 @@ pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) 
         0
     } catch {
         ParseError { message } => emit_error(json_mode, "parse_error", message, 2)
+        tls_client.Error { kind, message } => emit_error(json_mode, "tls_client(${kind})", message, 1)
         std.sys.IoError { kind, .. } => emit_error(json_mode, "io_error", "${kind}", 1)
     }
 }

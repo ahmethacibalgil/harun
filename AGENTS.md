@@ -8,9 +8,9 @@ Use `harun` when a user pastes a browser DevTools **"Copy as cURL"** command (or
   curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/harun/main/install.sh
   sh install.sh
   ```
-- **From source** (Blood `v0.0.23` + `libtls-client` via `blood-tls-client` `v0.1.1`):
+- **From source** (Blood `v0.0.23` + `libtls-client` via `blood-tls-client` `v0.2.1`):
   ```sh
-  curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.1.1/native/fetch_or_build.sh
+  curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.1/native/fetch_or_build.sh
   chmod +x fetch_or_build.sh
   ./fetch_or_build.sh --install
   blood pkg fetch
@@ -68,6 +68,19 @@ harun https://example.com/admin --profiles default --keep-ua --expect-block 403 
 ```
 `--json` matrix output includes `policy` (`passed`, `violations`, `consistent_status`, `consistent_redirects`, `consistent_waf_challenge`, `unique_body_hashes`) and per-profile `results` (`status`, `protocol`, `elapsed_ms`, `bytes`, `body_blake3`, `redirect_target`, `waf_challenge`, `waf_headers`). `waf_challenge` checks headers, redirect paths, and the first 16 KiB of body HTML/JS (Cloudflare JS, Akamai Bot Manager, Imperva/Incapsula, AWS WAF captcha, DataDome, PerimeterX). Sensitive request/response headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) and URL credentials are redacted by default.
 
+### Step F: Spoof check, baseline drift, and `curl -F` multipart (`v0.3.0`)
+```sh
+# 4-way TLS/UA spoof detection matrix (genuine_chrome must pass; all 3 spoof vectors blocked with --expect-block)
+harun https://example.com --spoof-check --expect-block any --json
+
+# Baseline drift check (auto-replays profiles from baseline.json; exit 23 on status, bidirectional WAF challenge, or redirect drift)
+harun https://example.com --profiles default --json --out baseline.json
+harun https://example.com --compare baseline.json --strict-protocol --json
+
+# Multipart form upload via blood-tls-client v0.2.1 MultipartPart
+harun --json -- curl 'https://httpbin.org/post' -F 'field=val' -F 'file=@/tmp/sample.png;type=image/png'
+```
+
 ## 3. Error Schema & Exit Codes
 When `--json` is passed, CLI, parse, I/O, and transport failures still emit a single JSON line on stdout:
 ```json
@@ -80,7 +93,7 @@ When `--json` is passed, CLI, parse, I/O, and transport failures still emit a si
 | `1` | Transport, timeout, FFI, or file I/O error |
 | `2` | CLI flag error, invalid profile, cURL parse error, or unreadable input file |
 | `22` | HTTP `4xx` / `5xx` when `--fail` is set (matches `curl --fail`) |
-| `23` | Matrix policy violation (`--expect-consistent` or `--expect-block`) |
+| `23` | Matrix policy, `--spoof-check` (including `baseline_blocked`), or `--compare` drift violation |
 
 ## 4. Safety Rules for Agents
 - Prefer `--dry-run --json` before replaying mutating (`POST`/`PUT`/`PATCH`/`DELETE`) requests unless the user explicitly asked to execute them.
