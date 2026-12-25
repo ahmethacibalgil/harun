@@ -3,6 +3,10 @@ namespace harun
 
 pub struct RunOptions {
     pub profile: str,
+    pub profiles_spec: Option<str>,
+    pub keep_ua: bool,
+    pub delay_ms: u64,
+    pub matrix_policy: MatrixPolicy,
     pub proxy: Option<str>,
     pub out_path: Option<str>,
     pub header_overrides: Vec<(str, str)>,
@@ -20,6 +24,10 @@ pub struct RunOptions {
 pub fn RunOptions.default() -> RunOptions {
     RunOptions {
         profile: "auto",
+        profiles_spec: .None,
+        keep_ua: false,
+        delay_ms: 0,
+        matrix_policy: MatrixPolicy.none(),
         proxy: .None,
         out_path: .None,
         header_overrides: [],

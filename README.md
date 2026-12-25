@@ -107,7 +107,25 @@ harun --file examples/fingerprint-chrome.curl -x 'http://user:pass@127.0.0.1:808
 
 If the request fails, `scheme://user:pass@host` credentials (both proxy and target URL userinfo) are automatically redacted to `scheme://***@host`.
 
-### 6. AI agent & automation workflow (`--json` + `--max-bytes`)
+### 6. Multi-profile WAF / CDN audit matrix & CI policy gate (`v0.2.0`)
+
+Test the same request across real browser profiles (`chrome154`, `firefox148`, `safari27_2`, `okhttp4_android_13`, and `http1` / `<profile>+h1`) to catch unintended WAF blocks, HTTP/1.1 regressions, or header/redirect divergence:
+
+```sh
+# Default 5-profile matrix with adapted User-Agent & Client Hints (fail CI with exit 23 on divergence)
+harun --profiles default --expect-consistent --json --file examples/fingerprint-chrome.curl
+
+# Verify a protected route blocks all profiles (e.g. HTTP 403 or any WAF challenge), keeping original UA to test spoof detection
+harun --profiles default --keep-ua --expect-block 403 --delay-ms 150 --json --file examples/post-json-cookies.curl
+
+# Save a redacted JSON audit report (Authorization, Cookie, Set-Cookie, and URL credentials automatically masked)
+harun --profiles chrome154,firefox148,safari27_2,http1 --json --out audit-report.json --file examples/fingerprint-chrome.curl
+```
+
+- `--adapt-ua` (default in matrix): aligns `User-Agent` per profile and strips Chrome-only `sec-ch-ua*` headers for Firefox/Safari/OkHttp to avoid false-positive WAF blocks. Pass `--keep-ua` to intentionally test UA-vs-TLS spoof detection.
+- `--expect-consistent`: checks `status`, WAF challenge headers (`cf-mitigated`, `x-amzn-waf-action`, `x-sucuri-block`, `x-datadome`), and redirect targets; dynamic `body_blake3` hashes and `cf-ray` values are recorded in the report without causing false positives.
+
+### 7. AI agent & automation workflow (`--json` + `--max-bytes`)
 
 ```sh
 # Step 1: Inspect parsed request safely (no network call; auth & cookies redacted to ***)
@@ -146,6 +164,11 @@ See [examples/README.md](examples/README.md) for ready-to-run `.curl` fixtures:
 | Flag | Description |
 |---|---|
 | `-p, --profile <name>` | Browser profile (default: `auto`; e.g. `chrome154`, `firefox148`, `safari27_2`, `custom:<id>`). |
+| `--profiles <csv\|default>` | Run a multi-profile audit matrix (`default` = `chrome154,firefox148,safari27_2,okhttp4_android_13,http1`; supports `<profile>+h1`). |
+| `--adapt-ua` / `--keep-ua` | Adapt `User-Agent` & strip non-Chromium `sec-ch-ua*` per matrix profile (default), or keep original headers for WAF spoof testing. |
+| `--expect-consistent` | CI gate: exit `23` if `status`, WAF challenge signal, or redirect target diverges across matrix profiles. |
+| `--expect-block <st\|any>` | CI gate: exit `23` if any matrix profile is not blocked with `<status>` (e.g. `403`) or `any` (`401`/`403`/`429`/`503`/WAF challenge). |
+| `--delay-ms <ms>` | Sleep `<ms>` milliseconds between matrix profile requests to avoid burst rate limits (default: `0`). |
 | `-H, --header <K: V>` | Override or add a request header (repeatable). |
 | `-x, --proxy <url>` | Override proxy URL (`http://`, `https://`, `socks5://`). |
 | `-o, --out <path>` | Save raw response bytes to file. |
@@ -170,7 +193,8 @@ See [examples/README.md](examples/README.md) for ready-to-run `.curl` fixtures:
 | `0` | Success (HTTP response received, or `--dry-run` / `--list-profiles` / `--help` / `--version` ok) |
 | `1` | Transport, timeout, FFI, or file I/O error |
 | `2` | CLI flag error, invalid profile, cURL parse error, or unreadable input file |
-| `22` | HTTP `4xx` / `5xx` when `--fail` is set |
+| `22` | HTTP `4xx` / `5xx` when `--fail` is set (single replay) |
+| `23` | Matrix policy violation (`--expect-consistent` or `--expect-block`) |
 
 ## Notes
 - Built on `tls_client` (`core`) and `tls_client.native` (`native`, `allow_ffi: true`) from `blood-tls-client` `v0.1.1`.

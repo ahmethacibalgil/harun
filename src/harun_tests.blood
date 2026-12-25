@@ -298,3 +298,125 @@ test "edge cases: schemeless URL, empty --data-raw POST, CLI Cookie/Authorizatio
     assert dr.contains("\"Authorization\":\"***\"")
     assert !dr.contains("\"authorization\":")
 }
+
+test "matrix profiles parsing, UA/sec-ch-ua adaptation, and CLI flags" {
+    let def_targets = parse_matrix_profiles("default")?
+    assert def_targets.len() == 5
+    assert def_targets[0].label == "chrome_154" && !def_targets[0].force_http1
+    assert def_targets[1].label == "firefox_148" && !def_targets[1].force_http1
+    assert def_targets[2].label == "safari_27_2" && !def_targets[2].force_http1
+    assert def_targets[3].label == "okhttp4_android_13" && !def_targets[3].force_http1
+    assert def_targets[4].label == "chrome_154+h1" && def_targets[4].force_http1
+
+    let custom_h1 = parse_matrix_profiles("firefox135+h1,safari27_2")?
+    assert custom_h1.len() == 2
+    assert custom_h1[0].label == "firefox_135+h1" && custom_h1[0].force_http1
+
+    let base = parse_curl("curl 'https://example.com' -H 'sec-ch-ua: \"Chromium\";v=\"154\"' -H 'sec-ch-ua-platform: \"macOS\"' -H 'User-Agent: Chrome/154'")?
+    let ff_adapted = adapt_parsed_for_target(base, def_targets[1], true)
+    assert !has_header_name_ci(ff_adapted.headers, "sec-ch-ua")
+    assert !has_header_name_ci(ff_adapted.headers, "sec-ch-ua-platform")
+    assert (header_value_ci(ff_adapted.headers, "user-agent") ?? "").contains("Firefox/148.0")
+
+    let ff_kept = adapt_parsed_for_target(base, def_targets[1], false)
+    assert has_header_name_ci(ff_kept.headers, "sec-ch-ua")
+    assert (header_value_ci(ff_kept.headers, "user-agent") ?? "") == "Chrome/154"
+
+    let act = parse_cli_args(["--profiles", "default", "--expect-consistent", "--delay-ms", "150", "--keep-ua", "--json"])?
+    match act {
+        .Run { options, .. } => {
+            assert options.profiles_spec == .Some("default")
+            assert options.matrix_policy.expect_consistent
+            assert options.delay_ms == 150
+            assert options.keep_ua
+            assert options.json_output
+        }
+        _ => assert false
+    }
+
+    let conflict = try { let _ = parse_cli_args(["-p", "chrome154", "--profiles", "default"])?; false } catch {
+        ParseError { message } => message.contains("cannot combine")
+    }
+    assert conflict
+
+    assert parse_expect_block("403")? == .ExactStatus(403)
+    assert parse_expect_block("any")? == .AnyBlock
+}
+
+test "matrix policy evaluation catches status, WAF challenge, redirect divergence and allows dynamic body hashes" {
+    let ok_a = MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0", body_blake3: "aaaa" }
+    let ok_b = MatrixRow { profile: "firefox_148", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0", body_blake3: "bbbb" }
+    let eval_ok = evaluate_matrix_policy([ok_a, ok_b], MatrixPolicy { expect_consistent: true, expect_block: .None })
+    assert eval_ok.passed
+    assert eval_ok.consistent_status
+    assert eval_ok.unique_body_hashes == 2
+
+    let blocked = MatrixRow {
+        profile: "safari_27_2",
+        force_http1: false,
+        ok: true,
+        status: .Some(403),
+        protocol: "HTTP/2.0",
+        body_blake3: "cccc",
+        waf_challenge: .Some("cf-mitigated:challenge"),
+    }
+    let ok_c = MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(200), protocol: "HTTP/2.0", body_blake3: "aaaa" }
+    let eval_div = evaluate_matrix_policy([ok_c, blocked], MatrixPolicy { expect_consistent: true, expect_block: .None })
+    assert !eval_div.passed
+    assert !eval_div.consistent_status
+    assert !eval_div.consistent_waf_challenge
+    assert eval_div.violations.len() >= 2
+
+    let b1 = MatrixRow { profile: "chrome_154", force_http1: false, ok: true, status: .Some(403) }
+    let b2 = MatrixRow { profile: "okhttp4_android_13", force_http1: false, ok: true, status: .Some(200) }
+    let eval_blk = evaluate_matrix_policy([b1, b2], MatrixPolicy { expect_consistent: false, expect_block: .ExactStatus(403) })
+    assert !eval_blk.passed
+    assert eval_blk.violations.len() == 1
+}
+
+test "run_matrix_audit end-to-end with Transport.Fixed, Clock.Fixed, MemFs, and WAF header extraction" {
+    let hdrs: Map<str, Vec<str>> = Map.new()
+    hdrs.insert("Server", ["cloudflare"])
+    hdrs.insert("CF-Mitigated", ["challenge"])
+    hdrs.insert("CF-Ray", ["abc123-IST"])
+    hdrs.insert("Set-Cookie", ["cf_clearance=secret_should_not_appear"])
+    let stub = tls_client.Response {
+        status: 403u16,
+        target: "https://example.com/protected",
+        protocol: "HTTP/2.0",
+        headers: hdrs,
+        cookies: Map.new(),
+        session_id: .None,
+        body: .Text("challenge page"),
+    }
+    let opts = RunOptions.default()
+    opts.json_output = true
+    opts.delay_ms = 50
+    opts.out_path = .Some("/matrix-report.json")
+    opts.matrix_policy = MatrixPolicy { expect_consistent: true, expect_block: .ExactStatus(403) }
+
+    provide { tls_client.Transport.Fixed(move stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rc = run_matrix_audit("curl 'https://u:pw@example.com/protected' -H 'Authorization: Bearer topsec' -H 'Cookie: sid=xyz'", opts, "chrome154,firefox148")
+        assert rc == 0
+        let report_bytes = std.sys.Fs.read("/matrix-report.json")?
+        let report = std.text.from_utf8_slice(report_bytes.view_of())?
+        assert report.contains("\"ok\":true")
+        assert report.contains("\"cf-mitigated\":\"challenge\"")
+        assert report.contains("\"server\":\"cloudflare\"")
+        assert !report.contains("topsec")
+        assert !report.contains("sid=xyz")
+        assert !report.contains("secret_should_not_appear")
+        assert !report.contains("u:pw")
+    }
+
+    // Verify exit 23 when --expect-block 403 fails against 200 OK.
+    let ok_stub = tls_client.Response { status: 200u16, protocol: "HTTP/2.0", body: .Text("allowed") }
+    let fail_opts = RunOptions.default()
+    fail_opts.json_output = true
+    fail_opts.out_path = .Some("/matrix-fail.json")
+    fail_opts.matrix_policy = MatrixPolicy { expect_consistent: false, expect_block: .ExactStatus(403) }
+    provide { tls_client.Transport.Fixed(move ok_stub), std.sys.SystemStdio, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rc = run_matrix_audit("curl 'https://example.com/admin'", fail_opts, "chrome154,http1")
+        assert rc == 23
+    }
+}

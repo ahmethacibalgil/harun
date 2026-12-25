@@ -1,7 +1,7 @@
 /// CLI entry point for `harun`: replay DevTools "Copy as cURL" with real browser TLS fingerprints.
 namespace harun
 
-priv const VERSION: str = "0.1.0"
+priv const VERSION: str = "0.2.0"
 
 pub enum CliAction {
     Help,
@@ -17,7 +17,7 @@ pub enum CliAction {
 }
 
 priv fn print_usage() -> u8 needs { std.sys.Stdio } {
-    let text = "harun ${VERSION} - replay DevTools \"Copy as cURL\" with real browser TLS fingerprints\n\nUsage:\n  pbpaste | harun [options]\n  harun [options] --file <path>\n  harun [options] \"<curl command>\"\n  harun [options] -- curl <args...>\n\nOptions:\n  -p, --profile <name>     Browser profile (default: auto; e.g. chrome154, firefox148, safari27_2, custom:<id>)\n  -H, --header <K: V>      Override or add a request header (repeatable)\n  -x, --proxy <url>        Override proxy URL\n  -o, --out <path>         Save raw response bytes to file\n  -f, --file <path>        Read cURL command from file instead of stdin\n  -i, --include            Print response status line and headers before body\n  -v, --verbose            Print request/response summary to stderr\n      --json               Emit a single structured JSON object on stdout (agent-friendly)\n      --max-bytes <n>      Truncate stdout/JSON response body at <n> bytes\n      --show-secrets       Do not redact sensitive headers/URL credentials in --dry-run --json\n      --raw                Request raw response bytes (for piping binary to stdout)\n      --fail               Exit with code 22 on HTTP 4xx/5xx responses\n      --timeout-ms <ms>    Request timeout in milliseconds (default: 30000)\n      --dry-run            Parse and print summary without sending request\n      --list-profiles      List built-in browser profiles (supports --json)\n  -h, --help               Show this help\n      --version            Show version\n"
+    let text = "harun ${VERSION} - replay DevTools \"Copy as cURL\" with real browser TLS fingerprints & WAF matrix audits\n\nUsage:\n  pbpaste | harun [options]\n  harun [options] --file <path>\n  harun [options] --profiles default --expect-consistent --json --file <path>\n  harun [options] -- curl <args...>\n\nOptions:\n  -p, --profile <name>         Browser profile (default: auto; e.g. chrome154, firefox148, safari27_2, custom:<id>)\n      --profiles <csv|default> Run a multi-profile audit matrix (default: chrome154,firefox148,safari27_2,okhttp4_android_13,http1)\n      --adapt-ua               Adapt User-Agent & strip non-Chromium sec-ch-ua* per matrix profile (default in matrix)\n      --keep-ua                Keep original User-Agent & headers unchanged across matrix profiles (WAF spoof testing)\n      --expect-consistent      Exit 23 if status, WAF challenge, or redirect target diverges across matrix profiles\n      --expect-block <st|any>  Exit 23 if any matrix profile is not blocked with <status> (e.g. 403) or 'any'\n      --delay-ms <ms>          Delay between matrix profile requests in milliseconds (default: 0)\n  -H, --header <K: V>          Override or add a request header (repeatable)\n  -x, --proxy <url>            Override proxy URL\n  -o, --out <path>             Save raw response bytes (or matrix report) to file\n  -f, --file <path>            Read cURL command from file instead of stdin\n  -i, --include                Print response status line and headers before body\n  -v, --verbose                Print request/response summary to stderr\n      --json                   Emit a single structured JSON object on stdout (agent & CI friendly)\n      --max-bytes <n>          Truncate stdout/JSON response body at <n> bytes\n      --show-secrets           Do not redact sensitive headers/URL credentials in reports\n      --raw                    Request raw response bytes (for piping binary to stdout)\n      --fail                   Exit with code 22 on HTTP 4xx/5xx responses (single replay)\n      --timeout-ms <ms>        Request timeout in milliseconds (default: 30000)\n      --dry-run                Parse and print summary/plan without sending requests\n      --list-profiles          List built-in browser profiles (supports --json)\n  -h, --help                   Show this help\n      --version                Show version\n"
     try {
         std.sys.Stdio.write_out(text)?
         0
@@ -51,6 +51,17 @@ priv fn parse_max_bytes_arg(raw: str) -> u64 fails { ParseError } {
     limit
 }
 
+priv fn parse_delay_ms_arg(raw: str) -> u64 fails { ParseError } {
+    let ms = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail ParseError { message: "invalid --delay-ms value: ${raw}" }
+        std.Overflow { .. } => fail ParseError { message: "--delay-ms value overflows u64: ${raw}" }
+    }
+    if ms > tls_client.MAX_TIMEOUT_MS {
+        fail ParseError { message: "--delay-ms must be <= ${tls_client.MAX_TIMEOUT_MS}" }
+    }
+    ms
+}
+
 priv fn parse_cli_header_override(raw: str) -> (str, str) fails { ParseError } {
     match split_once(raw, ':') {
         .Some((k, v)) => {
@@ -72,10 +83,23 @@ priv fn take_cli_val(args: Vec<str>, mut idx: u64, flag: str) -> str fails { Par
     args[idx].clone()
 }
 
-priv fn apply_cli_kv(mut opts: RunOptions, mut file_path: Option<str>, flag: str, val: str) -> bool fails { ParseError } {
+priv fn apply_cli_kv(mut opts: RunOptions, mut file_path: Option<str>, mut explicit_single_profile: bool, flag: str, val: str) -> bool fails { ParseError } {
     match flag {
         "-p" | "--profile" => {
             opts.profile = val.clone()
+            explicit_single_profile = true
+            true
+        }
+        "--profiles" => {
+            opts.profiles_spec = .Some(val.clone())
+            true
+        }
+        "--expect-block" => {
+            opts.matrix_policy.expect_block = parse_expect_block(val)?
+            true
+        }
+        "--delay-ms" => {
+            opts.delay_ms = parse_delay_ms_arg(val)?
             true
         }
         "-H" | "--header" => {
@@ -122,6 +146,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
     let positional_parts: Vec<str> = []
     let after_double_dash = false
     let list_profiles = false
+    let explicit_single_profile = false
 
     let i: u64 = 0
     while i < args.len() {
@@ -138,7 +163,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
         }
         if a.starts_with("--") {
             if split_once(a, '=') is .Some((flag, val)) {
-                if !apply_cli_kv(mut opts, mut file_path, flag, val)? {
+                if !apply_cli_kv(mut opts, mut file_path, mut explicit_single_profile, flag, val)? {
                     fail ParseError { message: "unknown option: ${flag}" }
                 }
                 i = i + 1
@@ -150,10 +175,13 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
             "-h" | "--help" => return .Help
             "--version" => return .Version
             "--list-profiles" => { list_profiles = true }
-            "-p" | "--profile" | "-H" | "--header" | "-x" | "--proxy" | "-o" | "--out" | "-f" | "--file" | "--timeout-ms" | "--max-bytes" => {
+            "-p" | "--profile" | "--profiles" | "--expect-block" | "--delay-ms" | "-H" | "--header" | "-x" | "--proxy" | "-o" | "--out" | "-f" | "--file" | "--timeout-ms" | "--max-bytes" => {
                 let val = take_cli_val(args, mut i, a)?
-                let _ = apply_cli_kv(mut opts, mut file_path, a, val)?
+                let _ = apply_cli_kv(mut opts, mut file_path, mut explicit_single_profile, a, val)?
             }
+            "--expect-consistent" => { opts.matrix_policy.expect_consistent = true }
+            "--keep-ua" => { opts.keep_ua = true }
+            "--adapt-ua" => { opts.keep_ua = false }
             "-i" | "--include" => { opts.include_headers = true }
             "-v" | "--verbose" => { opts.verbose = true }
             "--dry-run" => { opts.dry_run = true }
@@ -173,6 +201,18 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
 
     if list_profiles {
         return .ListProfiles { json_output: opts.json_output }
+    }
+
+    let has_matrix_policy = opts.matrix_policy.expect_consistent || !(opts.matrix_policy.expect_block is .None)
+    if opts.profiles_spec is .Some(_) && explicit_single_profile {
+        fail ParseError { message: "cannot combine --profile with --profiles" }
+    }
+    if opts.profiles_spec is .None && has_matrix_policy {
+        if explicit_single_profile {
+            opts.profiles_spec = .Some(opts.profile.clone())
+        } else {
+            opts.profiles_spec = .Some("default")
+        }
     }
 
     let positional_curl: Option<str> = if positional_parts.is_empty() {
@@ -199,7 +239,7 @@ priv fn read_stdin_all() -> str needs { std.sys.Stdio } fails { ParseError } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     let raw_args = std.os.args()
     let want_json = args_want_json(raw_args)
 
@@ -255,7 +295,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
             }
 
             provide { tls_client.native.Sys, tls_client.native.Live } {
-                replay_curl(raw_curl, options)
+                match options.profiles_spec {
+                    .Some(spec) => run_matrix_audit(raw_curl, options, spec)
+                    .None => replay_curl(raw_curl, options)
+                }
             }
         }
     }

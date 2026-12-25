@@ -1,10 +1,10 @@
 Package {
     name: "harun"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "harun.main"
     src: "."
-    caps: [.Random, .Stdio, .Fs, .Env]
-    test_caps: [.Random, .Stdio, .Fs, .Env]
+    caps: [.Random, .Stdio, .Fs, .Env, .Clock]
+    test_caps: [.Random, .Stdio, .Fs, .Env, .Clock]
     deps: [
         Dep {
             name: "tls_client"

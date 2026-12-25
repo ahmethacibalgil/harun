@@ -1,0 +1,726 @@
+/// Profile matrix runner, UA/Client-Hints adaptation, WAF/CDN diffing, and CI policy checks.
+namespace harun
+
+pub const DEFAULT_MATRIX_SPEC: str = "chrome154,firefox148,safari27_2,okhttp4_android_13,http1"
+
+pub struct MatrixTarget {
+    pub label: str,
+    pub profile: tls_client.Profile,
+    pub force_http1: bool,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum BlockExpectation {
+    None,
+    AnyBlock,
+    ExactStatus(u16),
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct MatrixPolicy {
+    pub expect_consistent: bool,
+    pub expect_block: BlockExpectation,
+}
+
+pub fn MatrixPolicy.none() -> MatrixPolicy {
+    MatrixPolicy { expect_consistent: false, expect_block: .None }
+}
+
+@derive(std.Json)
+pub struct MatrixRow {
+    pub profile: str,
+    pub force_http1: bool,
+    pub ok: bool,
+    @std.Json(omit_empty: true) pub status: Option<u16> = .None,
+    pub protocol: str = "",
+    pub elapsed_ms: u64 = 0,
+    pub bytes: u64 = 0,
+    pub body_blake3: str = "",
+    @std.Json(omit_empty: true) pub redirect_target: Option<str> = .None,
+    @std.Json(omit_empty: true) pub waf_challenge: Option<str> = .None,
+    pub waf_headers: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true) pub error: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct MatrixEvaluation {
+    pub passed: bool,
+    pub policy: str,
+    pub violations: Vec<str>,
+    pub consistent_status: bool,
+    pub consistent_redirects: bool,
+    pub consistent_waf_challenge: bool,
+    pub unique_body_hashes: u64,
+}
+
+@derive(std.Json)
+priv struct JsonMatrixPlanRow {
+    profile: str,
+    force_http1: bool,
+    user_agent: str,
+    sec_ch_ua_present: bool,
+}
+
+@derive(std.Json)
+priv struct JsonMatrixDryRunReport {
+    ok: bool,
+    dry_run: bool,
+    mode: str,
+    method: str,
+    url: str,
+    adapt_ua: bool,
+    delay_ms: u64,
+    headers: Map<str, str>,
+    cookie_count: u64,
+    has_body: bool,
+    targets: Vec<JsonMatrixPlanRow>,
+}
+
+@derive(std.Json)
+priv struct JsonMatrixReport {
+    ok: bool,
+    mode: str,
+    method: str,
+    url: str,
+    adapt_ua: bool,
+    delay_ms: u64,
+    request_headers: Map<str, str>,
+    policy: MatrixEvaluation,
+    results: Vec<MatrixRow>,
+}
+
+/// Parses `--profiles <csv>` or `--profiles default` into concrete `MatrixTarget` entries.
+/// Supports `http1` (alias for `chrome154+h1`) and `<profile>+h1` suffixes for `force_http1`.
+pub fn parse_matrix_profiles(spec: str) -> Vec<MatrixTarget> fails { ParseError } {
+    let trimmed = trim_ascii(spec)
+    if trimmed.is_empty() {
+        fail ParseError { message: "--profiles must not be empty (try --profiles default)" }
+    }
+    let effective = if ascii_lower(trimmed) == "default" { DEFAULT_MATRIX_SPEC } else { trimmed }
+    let parts = effective.split(",")
+    let targets: Vec<MatrixTarget> = []
+    for i in 0..parts.len() {
+        let item = trim_ascii(parts[i])
+        if item.is_empty() { continue }
+        let low = ascii_lower(item)
+        if low == "http1" || low == "force_http1" || low == "force-http1" {
+            targets.push(MatrixTarget { label: "chrome_154+h1", profile: .Chrome154, force_http1: true })
+            continue
+        }
+        if low.ends_with("+h1") && item.len() > 3 {
+            let base = item[0..item.len() - 3].clone()
+            let prof = parse_profile(base)?
+            let lbl = "${prof.identifier()}+h1"
+            targets.push(MatrixTarget { label: lbl, profile: prof, force_http1: true })
+            continue
+        }
+        let prof = parse_profile(item)?
+        let lbl = prof.identifier()
+        targets.push(MatrixTarget { label: lbl, profile: prof, force_http1: false })
+    }
+    if targets.is_empty() {
+        fail ParseError { message: "--profiles produced no valid targets" }
+    }
+    targets
+}
+
+/// Parses `--expect-block <status|any>`.
+pub fn parse_expect_block(raw: str) -> BlockExpectation fails { ParseError } {
+    let t = ascii_lower(trim_ascii(raw))
+    if t == "any" {
+        return .AnyBlock
+    }
+    let code = try { std.num.parse_u64(t)? } catch {
+        std.Malformed { .. } => fail ParseError { message: "invalid --expect-block value '${raw}' (expected HTTP status like 403 or 'any')" }
+        std.Overflow { .. } => fail ParseError { message: "invalid --expect-block status code: ${raw}" }
+    }
+    if code < 100 || code > 599 {
+        fail ParseError { message: "--expect-block status must be between 100 and 599, got ${code}" }
+    }
+    .ExactStatus(code.to_u16())
+}
+
+priv fn is_chromium_profile(p: tls_client.Profile) -> bool {
+    match p {
+        .Chrome120 | .Chrome124 | .Chrome131 | .Chrome133 | .Chrome144
+        | .Chrome146 | .Chrome150 | .Chrome152 | .Chrome154
+        | .Brave146 | .Opera89 | .Opera90 | .Opera91 => true
+        _ => false
+    }
+}
+
+priv fn default_ua_for_profile(p: tls_client.Profile) -> str {
+    match p {
+        .Chrome120 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        .Chrome124 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        .Chrome131 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        .Chrome133 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+        .Chrome144 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
+        .Chrome146 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+        .Chrome150 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+        .Chrome152 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+        .Chrome154 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36"
+        .Brave146 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+        .Firefox120 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:120.0) Gecko/20100101 Firefox/120.0"
+        .Firefox123 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:123.0) Gecko/20100101 Firefox/123.0"
+        .Firefox132 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:132.0) Gecko/20100101 Firefox/132.0"
+        .Firefox133 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0"
+        .Firefox135 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0"
+        .Firefox147 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:147.0) Gecko/20100101 Firefox/147.0"
+        .Firefox148 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:148.0) Gecko/20100101 Firefox/148.0"
+        .Safari15_6_1 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6.1 Safari/605.1.15"
+        .Safari16_0 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"
+        .Safari27_2 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
+        .SafariIpad15_6 => "Mozilla/5.0 (iPad; CPU OS 15_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1"
+        .SafariIos16_0 => "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+        .SafariIos17_0 => "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        .SafariIos18_0 => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        .SafariIos18_5 => "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+        .SafariIos26_0 => "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+        .Opera89 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/103.0.0.0 Safari/537.36 OPR/89.0.0.0"
+        .Opera90 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/104.0.0.0 Safari/537.36 OPR/90.0.0.0"
+        .Opera91 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 OPR/91.0.0.0"
+        .OkHttp4Android11 => "okhttp/4.9.3"
+        .OkHttp4Android12 => "okhttp/4.10.0"
+        .OkHttp4Android13 => "okhttp/4.12.0"
+        .Cloudscraper => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+        .Custom(_) => ""
+    }
+}
+
+priv fn default_sec_ch_ua_for_profile(p: tls_client.Profile) -> Option<str> {
+    match p {
+        .Chrome120 => .Some("\"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome124 => .Some("\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome131 => .Some("\"Chromium\";v=\"131\", \"Google Chrome\";v=\"131\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome133 => .Some("\"Chromium\";v=\"133\", \"Google Chrome\";v=\"133\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome144 => .Some("\"Chromium\";v=\"144\", \"Google Chrome\";v=\"144\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome146 => .Some("\"Chromium\";v=\"146\", \"Google Chrome\";v=\"146\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome150 => .Some("\"Chromium\";v=\"150\", \"Google Chrome\";v=\"150\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome152 => .Some("\"Chromium\";v=\"152\", \"Google Chrome\";v=\"152\", \"Not?A_Brand\";v=\"99\"")
+        .Chrome154 => .Some("\"Chromium\";v=\"154\", \"Google Chrome\";v=\"154\", \"Not?A_Brand\";v=\"99\"")
+        .Brave146 => .Some("\"Chromium\";v=\"146\", \"Brave\";v=\"146\", \"Not?A_Brand\";v=\"99\"")
+        .Opera89 => .Some("\"Chromium\";v=\"103\", \"Opera\";v=\"89\", \"Not?A_Brand\";v=\"99\"")
+        .Opera90 => .Some("\"Chromium\";v=\"104\", \"Opera\";v=\"90\", \"Not?A_Brand\";v=\"99\"")
+        .Opera91 => .Some("\"Chromium\";v=\"105\", \"Opera\";v=\"91\", \"Not?A_Brand\";v=\"99\"")
+        _ => .None
+    }
+}
+
+priv fn clone_parsed_curl(p: ParsedCurl) -> ParsedCurl {
+    let hdrs: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in p.headers]
+    let order: Vec<str> = [h.clone() for h in p.header_order]
+    let cookies: Vec<(str, str)> = [(k.clone(), v.clone()) for (k, v) in p.cookies]
+    let auth: Option<(str, str)> = match p.basic_auth {
+        .Some((u, pw)) => .Some((u.clone(), pw.clone()))
+        .None => .None
+    }
+    ParsedCurl {
+        method: p.method,
+        method_explicit: p.method_explicit,
+        url: p.url.clone(),
+        headers: hdrs,
+        header_order: order,
+        cookie_header: p.cookie_header.clone(),
+        cookies,
+        body: p.body.clone(),
+        data_as_query: p.data_as_query,
+        basic_auth: auth,
+        proxy: p.proxy.clone(),
+        follow_redirects: p.follow_redirects,
+        insecure: p.insecure,
+        force_http1: p.force_http1,
+    }
+}
+
+/// Returns a per-profile copy of `base` with `User-Agent` and `sec-ch-ua*` headers adapted
+/// when `adapt_ua` is true (stripping Chromium Client Hints for Firefox/Safari/OkHttp).
+pub fn adapt_parsed_for_target(base: ParsedCurl, target: MatrixTarget, adapt_ua: bool) -> ParsedCurl {
+    let copy = clone_parsed_curl(base)
+    if target.force_http1 {
+        copy.force_http1 = true
+    }
+    if !adapt_ua {
+        return copy
+    }
+
+    let is_chromium = is_chromium_profile(target.profile)
+    let target_ua = default_ua_for_profile(target.profile)
+    let target_ch = default_sec_ch_ua_for_profile(target.profile)
+
+    if !is_chromium {
+        let filtered_hdrs: Vec<(str, str)> = []
+        for i in 0..copy.headers.len() {
+            let (k, v) = copy.headers[i]
+            if !ascii_lower(k).starts_with("sec-ch-ua") {
+                filtered_hdrs.push((k.clone(), v.clone()))
+            }
+        }
+        copy.headers = filtered_hdrs
+
+        let filtered_order: Vec<str> = []
+        for i in 0..copy.header_order.len() {
+            let h = copy.header_order[i]
+            if !h.starts_with("sec-ch-ua") {
+                filtered_order.push(h.clone())
+            }
+        }
+        copy.header_order = filtered_order
+    } else if target_ch is .Some(ch_val) {
+        if has_header_name_ci(copy.headers, "sec-ch-ua") {
+            push_header(mut copy, "sec-ch-ua", ch_val)
+        }
+    }
+
+    if !target_ua.is_empty() {
+        push_header(mut copy, "user-agent", target_ua)
+    }
+    copy
+}
+
+priv fn is_waf_or_cdn_header(lower_name: str) -> bool {
+    lower_name == "server"
+        || lower_name == "via"
+        || lower_name == "cf-mitigated"
+        || lower_name == "cf-ray"
+        || lower_name == "cf-cache-status"
+        || lower_name == "x-cache"
+        || lower_name == "x-served-by"
+        || lower_name == "x-akamai-transformed"
+        || lower_name == "akamai-grn"
+        || lower_name == "x-sucuri-id"
+        || lower_name == "x-sucuri-block"
+        || lower_name == "x-datadome"
+        || lower_name == "x-datadome-cid"
+        || lower_name == "x-px"
+        || lower_name == "x-iinfo"
+        || lower_name == "x-cdn"
+        || lower_name == "location"
+        || lower_name.starts_with("x-amzn-waf-")
+        || lower_name.starts_with("x-amz-cf-")
+        || lower_name.starts_with("x-waf-")
+        || lower_name.starts_with("x-fastly-")
+        || lower_name.starts_with("x-cloudflare-")
+        || lower_name.starts_with("x-edge-")
+}
+
+/// Extracts WAF/CDN diagnostic headers and detects explicit challenge indicators.
+pub fn extract_waf_signals(resp: tls_client.Response, req_url: str) -> (Map<str, str>, Option<str>, Option<str>) {
+    let waf: Map<str, str> = Map.new()
+    let challenge: Option<str> = .None
+    let location_hdr: Option<str> = .None
+
+    resp.headers.for_each { k, vals =>
+        let low = ascii_lower(k)
+        if !is_sensitive_header(low) && is_waf_or_cdn_header(low) && !vals.is_empty() {
+            let joined = std.text.join(vals, ", ")
+            let safe_val = if low == "location" {
+                let r = tls_client.redact_proxy_url(joined)
+                location_hdr = .Some(r.clone())
+                r
+            } else {
+                joined
+            }
+            waf.insert(low.clone(), safe_val.clone())
+
+            if low == "cf-mitigated" && ascii_lower(safe_val).contains("challenge") {
+                challenge = .Some("cf-mitigated:${safe_val}")
+            } else if low == "x-amzn-waf-action" {
+                challenge = .Some("x-amzn-waf-action:${safe_val}")
+            } else if low == "x-sucuri-block" {
+                challenge = .Some("x-sucuri-block:${safe_val}")
+            } else if low == "x-datadome" {
+                challenge = .Some("x-datadome:${safe_val}")
+            }
+        }
+    }
+
+    let redirect_target: Option<str> = if resp.status >= 300 && resp.status < 400 {
+        location_hdr
+    } else if !resp.target.is_empty() && resp.target != req_url {
+        .Some(tls_client.redact_proxy_url(resp.target))
+    } else {
+        .None
+    }
+
+    if challenge is .None {
+        if redirect_target is .Some(loc) {
+            let low_loc = ascii_lower(loc)
+            if low_loc.contains("/cdn-cgi/challenge") || low_loc.contains("captcha") {
+                challenge = .Some("redirect:${loc}")
+            }
+        }
+    }
+
+    (waf, challenge, redirect_target)
+}
+
+priv fn is_any_block_row(row: MatrixRow) -> bool {
+    if row.waf_challenge is .Some(_) {
+        return true
+    }
+    match row.status {
+        .Some(st) => st == 401 || st == 403 || st == 429 || st == 503
+        .None => false
+    }
+}
+
+priv fn policy_label(policy: MatrixPolicy) -> str {
+    match policy.expect_block {
+        .AnyBlock => if policy.expect_consistent { "expect_consistent+expect_block(any)" } else { "expect_block(any)" }
+        .ExactStatus(code) => if policy.expect_consistent { "expect_consistent+expect_block(${code})" } else { "expect_block(${code})" }
+        .None => if policy.expect_consistent { "expect_consistent" } else { "audit_only" }
+    }
+}
+
+/// Evaluates consistency and block policies across matrix results (pure, deterministic).
+pub fn evaluate_matrix_policy(results: Vec<MatrixRow>, policy: MatrixPolicy) -> MatrixEvaluation {
+    let violations: Vec<str> = []
+    let hashes: Set<str> = Set.new()
+
+    let first_status: Option<u16> = .None
+    let consistent_status = true
+    let first_redirect: Option<str> = .None
+    let have_first_redirect = false
+    let consistent_redirects = true
+    let first_waf: Option<str> = .None
+    let have_first_waf = false
+    let consistent_waf_challenge = true
+
+    for i in 0..results.len() {
+        let row = results[i]
+        if !row.body_blake3.is_empty() {
+            let _ = hashes.insert(row.body_blake3.clone())
+        }
+
+        if row.ok {
+            if row.status is .Some(st) {
+                match first_status {
+                    .None => { first_status = .Some(st) }
+                    .Some(prev) => {
+                        if prev != st { consistent_status = false }
+                    }
+                }
+            }
+            if !have_first_redirect {
+                first_redirect = row.redirect_target.clone()
+                have_first_redirect = true
+            } else if first_redirect != row.redirect_target {
+                consistent_redirects = false
+            }
+
+            if !have_first_waf {
+                first_waf = row.waf_challenge.clone()
+                have_first_waf = true
+            } else if first_waf != row.waf_challenge {
+                consistent_waf_challenge = false
+            }
+        } else {
+            consistent_status = false
+        }
+    }
+
+    if policy.expect_consistent {
+        for i in 0..results.len() {
+            let row = results[i]
+            if !row.ok {
+                let err_msg = row.error ?? "request failed"
+                violations.push("profile '${row.profile}' failed: ${err_msg}")
+            }
+        }
+        if !consistent_status {
+            let parts: Vec<str> = []
+            for i in 0..results.len() {
+                let r = results[i]
+                let st_str = match r.status { .Some(s) => "${s}", .None => "err" }
+                parts.push("${r.profile}=${st_str}")
+            }
+            violations.push("status divergence across profiles: ${std.text.join(parts, ", ")}")
+        }
+        if !consistent_waf_challenge {
+            let parts: Vec<str> = []
+            for i in 0..results.len() {
+                let r = results[i]
+                let ch = r.waf_challenge ?? "none"
+                parts.push("${r.profile}=${ch}")
+            }
+            violations.push("WAF challenge divergence across profiles: ${std.text.join(parts, ", ")}")
+        }
+        if !consistent_redirects {
+            let parts: Vec<str> = []
+            for i in 0..results.len() {
+                let r = results[i]
+                let rd = r.redirect_target ?? "none"
+                parts.push("${r.profile}=${rd}")
+            }
+            violations.push("redirect target divergence across profiles: ${std.text.join(parts, ", ")}")
+        }
+    }
+
+    match policy.expect_block {
+        .None => {}
+        .AnyBlock => {
+            for i in 0..results.len() {
+                let row = results[i]
+                if !row.ok {
+                    let err_msg = row.error ?? "request failed"
+                    violations.push("profile '${row.profile}' errored instead of blocking: ${err_msg}")
+                } else if !is_any_block_row(row) {
+                    let st = match row.status { .Some(s) => "${s}", .None => "none" }
+                    violations.push("profile '${row.profile}' was not blocked (got status=${st})")
+                }
+            }
+        }
+        .ExactStatus(expected) => {
+            for i in 0..results.len() {
+                let row = results[i]
+                if !row.ok {
+                    let err_msg = row.error ?? "request failed"
+                    violations.push("profile '${row.profile}' errored instead of status ${expected}: ${err_msg}")
+                } else if row.status != .Some(expected) {
+                    let st = match row.status { .Some(s) => "${s}", .None => "none" }
+                    violations.push("profile '${row.profile}' expected block status ${expected}, got ${st}")
+                }
+            }
+        }
+    }
+
+    MatrixEvaluation {
+        passed: violations.is_empty(),
+        policy: policy_label(policy),
+        violations,
+        consistent_status,
+        consistent_redirects,
+        consistent_waf_challenge,
+        unique_body_hashes: hashes.len(),
+    }
+}
+
+priv fn build_redacted_request_headers(parsed: ParsedCurl, show_secrets: bool) -> Map<str, str> {
+    let hdr_map: Map<str, str> = Map.new()
+    for i in 0..parsed.headers.len() {
+        let (k, v) = parsed.headers[i]
+        let val = if !show_secrets && is_sensitive_header(k) { "***" } else { v.clone() }
+        hdr_map.insert(k.clone(), move val)
+    }
+    if parsed.cookie_header is .Some(raw_c) {
+        let cval = if show_secrets { raw_c.clone() } else { "***" }
+        hdr_map.insert("cookie", move cval)
+    }
+    if parsed.basic_auth is .Some(_) {
+        if !has_header_name_ci(parsed.headers, "authorization") {
+            hdr_map.insert("authorization", if show_secrets { "Basic ***" } else { "***" })
+        }
+    }
+    hdr_map
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    let rem = width - s.len()
+    for _ in 0..rem {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn format_matrix_table(method_str: str, safe_url: str, adapt_ua: bool, results: Vec<MatrixRow>, eval: MatrixEvaluation) -> str {
+    let ua_mode = if adapt_ua { "adapt-ua" } else { "keep-ua" }
+    let out: str = "matrix: ${method_str} ${safe_url} (${ua_mode}, policy=${eval.policy})\n"
+    out.push("PROFILE               STATUS  PROTO     TIME    BYTES   BLAKE3        SIGNALS\n")
+    for i in 0..results.len() {
+        let r = results[i]
+        let st = match r.status { .Some(s) => "${s}", .None => "ERR" }
+        let proto = if r.protocol.is_empty() { "-" } else { r.protocol.clone() }
+        let hash12 = if r.body_blake3.len() >= 12 { r.body_blake3[0..12].clone() } else if r.body_blake3.is_empty() { "-" } else { r.body_blake3.clone() }
+        let notes: Vec<str> = []
+        if r.error is .Some(e) {
+            notes.push("error=${e}")
+        }
+        if r.waf_challenge is .Some(ch) {
+            notes.push("waf=${ch}")
+        }
+        if r.redirect_target is .Some(rd) {
+            notes.push("redirect=${rd}")
+        }
+        if r.waf_headers.get_view("server") is .Some(srv) {
+            notes.push("server=${srv}")
+        }
+        let sig = if notes.is_empty() { "-" } else { std.text.join(notes, " ") }
+        let p_col = pad_right(r.profile, 22)
+        let s_col = pad_right(st, 8)
+        let pr_col = pad_right(proto, 10)
+        let t_col = pad_right("${r.elapsed_ms}ms", 8)
+        let b_col = pad_right("${r.bytes}B", 8)
+        let h_col = pad_right(hash12, 14)
+        out.push("${p_col}${s_col}${pr_col}${t_col}${b_col}${h_col}${sig}\n")
+    }
+    if eval.passed {
+        out.push("policy: PASS (consistent_status=${eval.consistent_status} unique_hashes=${eval.unique_body_hashes})\n")
+    } else {
+        out.push("policy: FAIL\n")
+        for i in 0..eval.violations.len() {
+            out.push("  - ${eval.violations[i]}\n")
+        }
+    }
+    out
+}
+
+/// Runs a profile matrix audit across all requested targets and applies policy assertions.
+pub fn run_matrix_audit(raw_curl: str, options: RunOptions, profiles_spec: str) -> u8 needs { tls_client.Transport, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let json_mode = options.json_output
+    try {
+        let parsed = parse_curl(raw_curl)?
+        apply_header_overrides(mut parsed, options.header_overrides)
+        let targets = parse_matrix_profiles(profiles_spec)?
+        let adapt_ua = !options.keep_ua
+        let method_str = parsed.method.as_str()
+        let safe_url = if options.show_secrets { parsed.url.clone() } else { tls_client.redact_proxy_url(parsed.url) }
+        let redacted_req_headers = build_redacted_request_headers(parsed, options.show_secrets)
+
+        if options.dry_run {
+            let plan_rows: Vec<JsonMatrixPlanRow> = []
+            for i in 0..targets.len() {
+                let t = targets[i]
+                let adapted = adapt_parsed_for_target(parsed, t, adapt_ua)
+                let ua_val = header_value_ci(adapted.headers, "user-agent") ?? ""
+                let has_ch = has_header_name_ci(adapted.headers, "sec-ch-ua")
+                plan_rows.push(JsonMatrixPlanRow {
+                    profile: t.label.clone(),
+                    force_http1: t.force_http1,
+                    user_agent: ua_val,
+                    sec_ch_ua_present: has_ch,
+                })
+            }
+            if json_mode {
+                let report = JsonMatrixDryRunReport {
+                    ok: true,
+                    dry_run: true,
+                    mode: "matrix_dry_run",
+                    method: method_str,
+                    url: safe_url,
+                    adapt_ua,
+                    delay_ms: options.delay_ms,
+                    headers: redacted_req_headers,
+                    cookie_count: parsed.cookies.len(),
+                    has_body: parsed.body is .Some(_),
+                    targets: plan_rows,
+                }
+                std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            } else {
+                let names: Vec<str> = [t.label.clone() for t in targets]
+                std.sys.Stdio.write_out("matrix dry-run: ${method_str} ${safe_url} profiles=[${std.text.join(names, ", ")}] adapt_ua=${adapt_ua} delay_ms=${options.delay_ms}\n")?
+            }
+            return 0
+        }
+
+        let results: Vec<MatrixRow> = []
+        let any_ok = false
+        for i in 0..targets.len() {
+            if i > 0 && options.delay_ms > 0 {
+                std.time.sleep(std.time.millis(options.delay_ms.to_i64()))
+            }
+            let target = targets[i]
+            let adapted = adapt_parsed_for_target(parsed, target, adapt_ua)
+            let req_url = adapted.url.clone()
+            let req = to_request(move adapted, target.profile, options.proxy, options.timeout_ms, true)
+
+            if options.verbose && !json_mode {
+                std.sys.Stdio.eprintln("> [${target.label}] ${method_str} ${safe_url}")
+            }
+
+            let start_ns = std.perf.now_ns()
+            let send_res = try tls_client.send(req)
+            let end_ns = std.perf.now_ns()
+            let elapsed_ms: u64 = if end_ns >= start_ns { (end_ns - start_ns) / 1000000 } else { 0 }
+
+            match send_res {
+                .Ok(resp) => {
+                    any_ok = true
+                    let raw_bytes = resp.as_bytes()
+                    let body_blake3 = std.enc.hex_32(std.hash.blake3(raw_bytes))
+                    let (waf_headers, waf_challenge, redirect_target) = extract_waf_signals(resp, req_url)
+                    if options.verbose && !json_mode {
+                        std.sys.Stdio.eprintln("< [${target.label}] ${resp.protocol} ${resp.status} (${elapsed_ms}ms, ${raw_bytes.len} bytes)")
+                    }
+                    results.push(MatrixRow {
+                        profile: target.label.clone(),
+                        force_http1: target.force_http1,
+                        ok: true,
+                        status: .Some(resp.status),
+                        protocol: resp.protocol.clone(),
+                        elapsed_ms,
+                        bytes: raw_bytes.len,
+                        body_blake3,
+                        redirect_target,
+                        waf_challenge,
+                        waf_headers,
+                        error: .None,
+                    })
+                }
+                .Err(tls_client.Error { kind, message }) => {
+                    if options.verbose && !json_mode {
+                        std.sys.Stdio.eprintln("! [${target.label}] ${kind}: ${message}")
+                    }
+                    results.push(MatrixRow {
+                        profile: target.label.clone(),
+                        force_http1: target.force_http1,
+                        ok: false,
+                        elapsed_ms,
+                        error: .Some("${kind}: ${message}"),
+                    })
+                }
+            }
+        }
+
+        let eval = evaluate_matrix_policy(results, options.matrix_policy)
+        let policy_passed = eval.passed
+        let has_policy = options.matrix_policy.expect_consistent || !(options.matrix_policy.expect_block is .None)
+        let report_ok = policy_passed && any_ok
+
+        let rendered: str = if json_mode {
+            let report = JsonMatrixReport {
+                ok: report_ok,
+                mode: "matrix",
+                method: method_str,
+                url: safe_url,
+                adapt_ua,
+                delay_ms: options.delay_ms,
+                request_headers: redacted_req_headers,
+                policy: eval,
+                results,
+            }
+            "${std.json.encode(report)}\n"
+        } else {
+            format_matrix_table(method_str, safe_url, adapt_ua, results, eval)
+        }
+
+        match options.out_path {
+            .Some(path) => {
+                std.sys.Fs.write(path, std.bytes.of_str(rendered))?
+                if json_mode {
+                    std.sys.Stdio.write_out(rendered)?
+                } else if options.verbose {
+                    std.sys.Stdio.eprintln("saved matrix report to ${path}")
+                }
+            }
+            .None => {
+                std.sys.Stdio.write_out(rendered)?
+            }
+        }
+
+        if !policy_passed {
+            return 23
+        }
+        if !any_ok && !has_policy {
+            return 1
+        }
+        0
+    } catch {
+        ParseError { message } => emit_error(json_mode, "parse_error", message, 2)
+        std.sys.IoError { kind, .. } => emit_error(json_mode, "io_error", "${kind}", 1)
+    }
+}

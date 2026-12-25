@@ -51,6 +51,19 @@ Default profile is `auto` (detects Chrome/Firefox/Safari/iOS/Brave/Opera/OkHttp 
 harun --json --max-bytes 32768 -H 'Authorization: Bearer new_token' --file request.curl
 ```
 
+### Step E: Run a WAF/CDN profile matrix & CI policy gate (`v0.2.0`)
+```sh
+# Dry-run plan (shows adapted UAs, sec-ch-ua stripping, and redacted headers; zero network)
+harun --profiles default --dry-run --json --file request.curl
+
+# Live 5-profile consistency audit (chrome154, firefox148, safari27_2, okhttp4_android_13, chrome154+h1)
+harun --profiles default --expect-consistent --delay-ms 150 --json --file request.curl
+
+# WAF block / spoof verification (--keep-ua retains original Chrome UA across non-Chrome TLS profiles)
+harun --profiles default --keep-ua --expect-block 403 --json --file request.curl
+```
+`--json` matrix output includes `policy` (`passed`, `violations`, `consistent_status`, `consistent_redirects`, `consistent_waf_challenge`, `unique_body_hashes`) and per-profile `results` (`status`, `protocol`, `elapsed_ms`, `bytes`, `body_blake3`, `redirect_target`, `waf_challenge`, `waf_headers`). Sensitive request headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) and URL credentials are redacted by default.
+
 ## 3. Error Schema & Exit Codes
 When `--json` is passed, CLI, parse, I/O, and transport failures still emit a single JSON line on stdout:
 ```json
@@ -63,6 +76,7 @@ When `--json` is passed, CLI, parse, I/O, and transport failures still emit a si
 | `1` | Transport, timeout, FFI, or file I/O error |
 | `2` | CLI flag error, invalid profile, cURL parse error, or unreadable input file |
 | `22` | HTTP `4xx` / `5xx` when `--fail` is set (matches `curl --fail`) |
+| `23` | Matrix policy violation (`--expect-consistent` or `--expect-block`) |
 
 ## 4. Safety Rules for Agents
 - Prefer `--dry-run --json` before replaying mutating (`POST`/`PUT`/`PATCH`/`DELETE`) requests unless the user explicitly asked to execute them.
