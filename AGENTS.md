@@ -39,6 +39,7 @@ Success response (`exit 0`, or `exit 22` with `"ok":false` when `--fail` trigger
 ```
 - When binary bytes are received (`--raw`), `body_encoding` is `"base64"` if non-UTF-8.
 - When `--out <path>` is passed with `--json`, raw bytes are saved to `<path>` and stdout returns `"body_encoding":"file"`, `"body":""`, `"out_path":"<path>"`.
+- Sensitive response headers (`Set-Cookie`, `Authorization`, etc.) in `--json` are automatically redacted to `["***"]` unless `--show-secrets` is passed.
 
 ### Step C: Discover supported browser profiles
 ```sh
@@ -51,8 +52,11 @@ Default profile is `auto` (detects Chrome/Firefox/Safari/iOS/Brave/Opera/OkHttp 
 harun --json --max-bytes 32768 -H 'Authorization: Bearer new_token' --file request.curl
 ```
 
-### Step E: Run a WAF/CDN profile matrix & CI policy gate (`v0.2.0`)
+### Step E: Run a WAF/CDN profile matrix & CI policy gate (`v0.2`)
 ```sh
+# Direct URL without cURL wrapper
+harun https://example.com --profiles default --expect-consistent --json
+
 # Dry-run plan (shows adapted UAs, sec-ch-ua stripping, and redacted headers; zero network)
 harun --profiles default --dry-run --json --file request.curl
 
@@ -60,9 +64,9 @@ harun --profiles default --dry-run --json --file request.curl
 harun --profiles default --expect-consistent --delay-ms 150 --json --file request.curl
 
 # WAF block / spoof verification (--keep-ua retains original Chrome UA across non-Chrome TLS profiles)
-harun --profiles default --keep-ua --expect-block 403 --json --file request.curl
+harun https://example.com/admin --profiles default --keep-ua --expect-block 403 --json
 ```
-`--json` matrix output includes `policy` (`passed`, `violations`, `consistent_status`, `consistent_redirects`, `consistent_waf_challenge`, `unique_body_hashes`) and per-profile `results` (`status`, `protocol`, `elapsed_ms`, `bytes`, `body_blake3`, `redirect_target`, `waf_challenge`, `waf_headers`). Sensitive request headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) and URL credentials are redacted by default.
+`--json` matrix output includes `policy` (`passed`, `violations`, `consistent_status`, `consistent_redirects`, `consistent_waf_challenge`, `unique_body_hashes`) and per-profile `results` (`status`, `protocol`, `elapsed_ms`, `bytes`, `body_blake3`, `redirect_target`, `waf_challenge`, `waf_headers`). `waf_challenge` checks headers, redirect paths, and the first 16 KiB of body HTML/JS (Cloudflare JS, Akamai Bot Manager, Imperva/Incapsula, AWS WAF captcha, DataDome, PerimeterX). Sensitive request/response headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`) and URL credentials are redacted by default.
 
 ## 3. Error Schema & Exit Codes
 When `--json` is passed, CLI, parse, I/O, and transport failures still emit a single JSON line on stdout:

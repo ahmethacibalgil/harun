@@ -1,6 +1,6 @@
 Package {
     name: "harun"
-    version: "0.2.0"
+    version: "0.2.1"
     entry: "harun.main"
     src: "."
     caps: [.Random, .Stdio, .Fs, .Env, .Clock]

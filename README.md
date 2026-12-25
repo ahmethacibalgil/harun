@@ -39,7 +39,7 @@ curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/harun/main/install
 sh install.sh
 ```
 
-`install.sh` downloads the matching release archive and `SHA256SUMS.txt` from GitHub Releases, verifies the SHA-256 checksum, bundles `libtls-client`, and installs `harun` into `~/.local/bin/harun`. Pin a specific version with `HARUN_VERSION=v0.1.0 sh install.sh`.
+`install.sh` downloads the matching release archive and `SHA256SUMS.txt` from GitHub Releases, verifies the SHA-256 checksum, bundles `libtls-client`, and installs `harun` into `~/.local/bin/harun`. Pin a specific version with `HARUN_VERSION=v0.2.1 sh install.sh`.
 
 ### Option 2: Build from source
 
@@ -107,23 +107,26 @@ harun --file examples/fingerprint-chrome.curl -x 'http://user:pass@127.0.0.1:808
 
 If the request fails, `scheme://user:pass@host` credentials (both proxy and target URL userinfo) are automatically redacted to `scheme://***@host`.
 
-### 6. Multi-profile WAF / CDN audit matrix & CI policy gate (`v0.2.0`)
+### 6. Multi-profile WAF / CDN audit matrix & CI policy gate (`v0.2`)
 
-Test the same request across real browser profiles (`chrome154`, `firefox148`, `safari27_2`, `okhttp4_android_13`, and `http1` / `<profile>+h1`) to catch unintended WAF blocks, HTTP/1.1 regressions, or header/redirect divergence:
+Test a direct URL or a DevTools cURL across real browser profiles (`chrome154`, `firefox148`, `safari27_2`, `okhttp4_android_13`, and `http1` / `<profile>+h1`) to catch unintended WAF blocks, HTTP/1.1 regressions, or header/redirect/HTML-challenge divergence:
 
 ```sh
-# Default 5-profile matrix with adapted User-Agent & Client Hints (fail CI with exit 23 on divergence)
+# Direct URL: default 5-profile matrix (fail CI with exit 23 on divergence)
+harun https://example.com --profiles default --expect-consistent
+
+# Same with a DevTools cURL file and JSON output
 harun --profiles default --expect-consistent --json --file examples/fingerprint-chrome.curl
 
 # Verify a protected route blocks all profiles (e.g. HTTP 403 or any WAF challenge), keeping original UA to test spoof detection
-harun --profiles default --keep-ua --expect-block 403 --delay-ms 150 --json --file examples/post-json-cookies.curl
+harun https://example.com/admin --profiles default --keep-ua --expect-block 403 --delay-ms 150 --json
 
 # Save a redacted JSON audit report (Authorization, Cookie, Set-Cookie, and URL credentials automatically masked)
-harun --profiles chrome154,firefox148,safari27_2,http1 --json --out audit-report.json --file examples/fingerprint-chrome.curl
+harun https://example.com --profiles chrome154,firefox148,safari27_2,http1 --json --out audit-report.json
 ```
 
-- `--adapt-ua` (default in matrix): aligns `User-Agent` per profile and strips Chrome-only `sec-ch-ua*` headers for Firefox/Safari/OkHttp to avoid false-positive WAF blocks. Pass `--keep-ua` to intentionally test UA-vs-TLS spoof detection.
-- `--expect-consistent`: checks `status`, WAF challenge headers (`cf-mitigated`, `x-amzn-waf-action`, `x-sucuri-block`, `x-datadome`), and redirect targets; dynamic `body_blake3` hashes and `cf-ray` values are recorded in the report without causing false positives.
+- `--adapt-ua` (default in matrix): aligns `User-Agent` and Chromium `sec-ch-ua*` (`sec-ch-ua`, `sec-ch-ua-full-version`, `sec-ch-ua-full-version-list`) per profile, and strips Chrome-only `sec-ch-ua*` headers for Firefox/Safari/OkHttp to avoid false-positive WAF blocks. Pass `--keep-ua` to intentionally test UA-vs-TLS spoof detection.
+- `--expect-consistent`: checks `status`, header/redirect/body WAF challenge signals (Cloudflare JS `Just a moment...`/`_cf_chl_opt`, Akamai Bot Manager `_abck`/`Access Denied`, Imperva `_Incapsula_Resource`, AWS WAF captcha, DataDome, PerimeterX), and redirect targets; dynamic `body_blake3` hashes and `cf-ray` values are recorded in the report without causing false positives.
 
 ### 7. AI agent & automation workflow (`--json` + `--max-bytes`)
 
@@ -175,9 +178,9 @@ See [examples/README.md](examples/README.md) for ready-to-run `.curl` fixtures:
 | `-f, --file <path>` | Read cURL command from file instead of stdin. |
 | `-i, --include` | Print response status line and headers before body. |
 | `-v, --verbose` | Print request/response summary (profile, status, timing, byte size) to stderr. |
-| `--json` | Emit a single structured JSON object on stdout (replay, `--dry-run`, `--list-profiles`, and errors). |
+| `--json` | Emit a single structured JSON object on stdout (replay, `--dry-run`, `--list-profiles`, matrix, and errors; `Set-Cookie` redacted by default). |
 | `--max-bytes <n>` | Truncate stdout/JSON response body at `<n>` bytes (UTF-8 safe for text). |
-| `--show-secrets` | Do not redact sensitive headers or URL credentials in `--dry-run --json`. |
+| `--show-secrets` | Do not redact sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`) or URL credentials in JSON output. |
 | `--raw` | Request raw response bytes when writing to stdout (for binary pipes). |
 | `--fail` | Exit with code `22` on HTTP `4xx`/`5xx` responses (matches `curl --fail`). |
 | `--timeout-ms <ms>` | Request timeout in milliseconds (default: `30000`). |
@@ -199,7 +202,7 @@ See [examples/README.md](examples/README.md) for ready-to-run `.curl` fixtures:
 ## Notes
 - Built on `tls_client` (`core`) and `tls_client.native` (`native`, `allow_ffi: true`) from `blood-tls-client` `v0.1.1`.
 - Unit tests use `tls_client.Transport.Fixed` and `std.sys.MemFs` with zero network or disk side effects (`blood check && blood lint && blood test`).
-- Supports POSIX/bash **"Copy as cURL"** (Chrome, Firefox, Safari). Windows `cmd` (`^` escapes) and `.har` waterfall replay are out of scope for `v0.1`.
+- Supports POSIX/bash **"Copy as cURL"** (Chrome, Firefox, Safari) as well as direct `http://`/`https://` URLs. Windows `cmd` (`^` escapes) and `.har` waterfall replay are out of scope for `v0.2`.
 - On hosts where Go's runtime and Blood's crash-trace signal handler conflict, run with `BLOOD_BACKTRACE=0`.
 
 ## License

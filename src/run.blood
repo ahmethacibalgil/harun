@@ -108,10 +108,15 @@ priv fn is_sensitive_header(name: str) -> bool {
         || low == "x-xsrf-token"
 }
 
-priv fn clone_response_headers(src: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+priv fn clone_response_headers(src: Map<str, Vec<str>>, show_secrets: bool) -> Map<str, Vec<str>> {
     let out: Map<str, Vec<str>> = Map.new()
     src.for_each { k, vs =>
-        let copied: Vec<str> = [v.clone() for v in vs]
+        let redact = !show_secrets && is_sensitive_header(k)
+        let copied: Vec<str> = if redact {
+            ["***" for _ in vs]
+        } else {
+            [v.clone() for v in vs]
+        }
         out.insert(k.clone(), move copied)
     }
     out
@@ -312,7 +317,7 @@ pub fn replay_curl(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.
                     elapsed_ms,
                     bytes: resp_len,
                     truncated: false,
-                    headers: clone_response_headers(resp.headers),
+                    headers: clone_response_headers(resp.headers, options.show_secrets),
                     body_encoding: "file",
                     body: "",
                     out_path: .Some(path.clone()),
@@ -341,7 +346,7 @@ pub fn replay_curl(raw_curl: str, options: RunOptions) -> u8 needs { tls_client.
                 elapsed_ms,
                 bytes: resp_len,
                 truncated,
-                headers: clone_response_headers(resp.headers),
+                headers: clone_response_headers(resp.headers, options.show_secrets),
                 body_encoding,
                 body: body_str,
                 out_path: .None,

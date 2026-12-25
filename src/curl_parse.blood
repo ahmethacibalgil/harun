@@ -522,8 +522,44 @@ priv fn apply_long_or_short_kv(mut parsed: ParsedCurl, flag: str, val: str) -> b
     }
 }
 
-/// Parses a `curl` command string into a `ParsedCurl` structure.
+priv fn is_bare_url(s: str) -> bool {
+    let low = ascii_lower(s)
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        return false
+    }
+    for i in 0..s.len() {
+        if is_space(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a `curl` command string (or a direct `http://`/`https://` URL) into a `ParsedCurl` structure.
 pub fn parse_curl(input: str) -> ParsedCurl fails { ParseError } {
+    let trimmed_input = trim_ascii(input)
+    if trimmed_input.is_empty() {
+        fail ParseError { message: "empty cURL command" }
+    }
+    if is_bare_url(trimmed_input) {
+        return ParsedCurl {
+            method: .Get,
+            method_explicit: false,
+            url: trimmed_input,
+            headers: [],
+            header_order: [],
+            cookie_header: .None,
+            cookies: [],
+            body: .None,
+            data_as_query: false,
+            basic_auth: .None,
+            proxy: .None,
+            follow_redirects: false,
+            insecure: false,
+            force_http1: false,
+        }
+    }
+
     let tokens = tokenize_curl(input)?
     if tokens.len() == 0 {
         fail ParseError { message: "empty cURL command" }

@@ -420,3 +420,87 @@ test "run_matrix_audit end-to-end with Transport.Fixed, Clock.Fixed, MemFs, and 
         assert rc == 23
     }
 }
+
+test "v0.2.1 fixes: Set-Cookie redaction in --json replay, bare URL, body WAF challenges, Safari27_2 & sec-ch-ua-full-version-list" {
+    // 1. Single --json replay redacts Set-Cookie unless --show-secrets is set.
+    let sc_hdrs: Map<str, Vec<str>> = Map.new()
+    sc_hdrs.insert("Set-Cookie", ["session_tok=super_secret_cookie; HttpOnly"])
+    sc_hdrs.insert("Content-Type", ["application/json"])
+    let sc_redacted = clone_response_headers(sc_hdrs, false)
+    let exp_masked: Vec<str> = ["***"]
+    let exp_ct: Vec<str> = ["application/json"]
+    let exp_raw: Vec<str> = ["session_tok=super_secret_cookie; HttpOnly"]
+    assert sc_redacted.get_view("Set-Cookie") == .Some(exp_masked)
+    assert sc_redacted.get_view("Content-Type") == .Some(exp_ct)
+    let sc_shown = clone_response_headers(sc_hdrs, true)
+    assert sc_shown.get_view("Set-Cookie") == .Some(exp_raw)
+
+    // 2. Direct bare URL works with --profiles without wrapping in `curl '...'`.
+    let direct_act = parse_cli_args(["https://example.com/api?a=1&b=2", "--profiles", "default", "--expect-consistent"])?
+    match direct_act {
+        .Run { options, positional_curl, .. } => {
+            assert positional_curl == .Some("https://example.com/api?a=1&b=2")
+            assert options.profiles_spec == .Some("default")
+            assert options.matrix_policy.expect_consistent
+        }
+        _ => assert false
+    }
+    let parsed_direct = parse_curl("https://example.com/api?a=1&b=2")?
+    assert parsed_direct.method == .Get && parsed_direct.url == "https://example.com/api?a=1&b=2"
+
+    // 3. Body-based WAF challenge detection (headerless Cloudflare JS, Imperva, AWS WAF, Akamai).
+    let cf_js = tls_client.Response {
+        status: 403u16,
+        protocol: "HTTP/2.0",
+        body: .Text("<html><title>Just a moment...</title><script>window._cf_chl_opt={};</script></html>"),
+    }
+    let (_, cf_ch, _) = extract_waf_signals(cf_js, "https://example.com")
+    assert cf_ch == .Some("body:cloudflare-challenge")
+
+    let inc_resp = tls_client.Response {
+        status: 200u16,
+        protocol: "HTTP/2.0",
+        body: .Text("<html><iframe src=\"/_Incapsula_Resource?SWJIYLWA=1\"></iframe></html>"),
+    }
+    let (_, inc_ch, _) = extract_waf_signals(inc_resp, "https://example.com")
+    assert inc_ch == .Some("body:imperva-incapsula")
+
+    let aws_resp = tls_client.Response {
+        status: 405u16,
+        protocol: "HTTP/2.0",
+        body: .Text("<script src=\"https://captcha.awswaf.com/challenge.js\"></script>"),
+    }
+    let (_, aws_ch, _) = extract_waf_signals(aws_resp, "https://example.com")
+    assert aws_ch == .Some("body:aws-waf-captcha")
+
+    let ak_hdrs: Map<str, Vec<str>> = Map.new()
+    ak_hdrs.insert("Set-Cookie", ["_abck=secret_akamai_token~0; Path=/"])
+    let ak_resp = tls_client.Response {
+        status: 403u16,
+        protocol: "HTTP/2.0",
+        headers: ak_hdrs,
+        body: .Text("<HTML><TITLE>Access Denied</TITLE>Reference #18.abc123</HTML>"),
+    }
+    let (ak_waf, ak_ch, _) = extract_waf_signals(ak_resp, "https://example.com")
+    assert ak_ch == .Some("body:akamai-access-denied")
+    assert ak_waf.get_view("waf-cookies") == .Some("_abck")
+
+    // HTTP 200 documentation/blog mentioning WAF phrases must NOT false-positive.
+    let doc_page = tls_client.Response {
+        status: 200u16,
+        protocol: "HTTP/2.0",
+        body: .Text("<html><body>How Cloudflare Just a moment... and Akamai Access Denied Reference # work, plus DataDome captcha and PerimeterX blocked notes.</body></html>"),
+    }
+    let (_, doc_ch, _) = extract_waf_signals(doc_page, "https://example.com/blog")
+    assert doc_ch is .None
+
+    // 4. Safari27_2 UA uses Version/27.2; Chromium adaptation updates sec-ch-ua-full-version-list too.
+    let targets = parse_matrix_profiles("chrome154,safari27_2")?
+    let ch_base = parse_curl("curl 'https://example.com' -H 'sec-ch-ua: \"Chromium\";v=\"133\"' -H 'sec-ch-ua-full-version-list: \"Chromium\";v=\"133.0.0.0\"' -H 'sec-ch-ua-full-version: \"133.0.0.0\"' -H 'User-Agent: Chrome/133'")?
+    let ch_154 = adapt_parsed_for_target(ch_base, targets[0], true)
+    assert (header_value_ci(ch_154.headers, "sec-ch-ua-full-version-list") ?? "").contains("154.0.0.0")
+    assert (header_value_ci(ch_154.headers, "sec-ch-ua-full-version") ?? "") == "\"154.0.0.0\""
+    let saf_27 = adapt_parsed_for_target(ch_base, targets[1], true)
+    assert (header_value_ci(saf_27.headers, "user-agent") ?? "").contains("Version/27.2")
+    assert !has_header_name_ci(saf_27.headers, "sec-ch-ua-full-version-list")
+}

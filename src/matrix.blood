@@ -170,7 +170,7 @@ priv fn default_ua_for_profile(p: tls_client.Profile) -> str {
         .Firefox148 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:148.0) Gecko/20100101 Firefox/148.0"
         .Safari15_6_1 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6.1 Safari/605.1.15"
         .Safari16_0 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"
-        .Safari27_2 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15"
+        .Safari27_2 => "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15"
         .SafariIpad15_6 => "Mozilla/5.0 (iPad; CPU OS 15_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1"
         .SafariIos16_0 => "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
         .SafariIos17_0 => "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
@@ -203,6 +203,44 @@ priv fn default_sec_ch_ua_for_profile(p: tls_client.Profile) -> Option<str> {
         .Opera89 => .Some("\"Chromium\";v=\"103\", \"Opera\";v=\"89\", \"Not?A_Brand\";v=\"99\"")
         .Opera90 => .Some("\"Chromium\";v=\"104\", \"Opera\";v=\"90\", \"Not?A_Brand\";v=\"99\"")
         .Opera91 => .Some("\"Chromium\";v=\"105\", \"Opera\";v=\"91\", \"Not?A_Brand\";v=\"99\"")
+        _ => .None
+    }
+}
+
+priv fn default_sec_ch_ua_full_version_for_profile(p: tls_client.Profile) -> Option<str> {
+    match p {
+        .Chrome120 => .Some("\"120.0.0.0\"")
+        .Chrome124 => .Some("\"124.0.0.0\"")
+        .Chrome131 => .Some("\"131.0.0.0\"")
+        .Chrome133 => .Some("\"133.0.0.0\"")
+        .Chrome144 => .Some("\"144.0.0.0\"")
+        .Chrome146 => .Some("\"146.0.0.0\"")
+        .Chrome150 => .Some("\"150.0.0.0\"")
+        .Chrome152 => .Some("\"152.0.0.0\"")
+        .Chrome154 => .Some("\"154.0.0.0\"")
+        .Brave146 => .Some("\"146.0.0.0\"")
+        .Opera89 => .Some("\"89.0.0.0\"")
+        .Opera90 => .Some("\"90.0.0.0\"")
+        .Opera91 => .Some("\"91.0.0.0\"")
+        _ => .None
+    }
+}
+
+priv fn default_sec_ch_ua_full_version_list_for_profile(p: tls_client.Profile) -> Option<str> {
+    match p {
+        .Chrome120 => .Some("\"Chromium\";v=\"120.0.0.0\", \"Google Chrome\";v=\"120.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome124 => .Some("\"Chromium\";v=\"124.0.0.0\", \"Google Chrome\";v=\"124.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome131 => .Some("\"Chromium\";v=\"131.0.0.0\", \"Google Chrome\";v=\"131.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome133 => .Some("\"Chromium\";v=\"133.0.0.0\", \"Google Chrome\";v=\"133.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome144 => .Some("\"Chromium\";v=\"144.0.0.0\", \"Google Chrome\";v=\"144.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome146 => .Some("\"Chromium\";v=\"146.0.0.0\", \"Google Chrome\";v=\"146.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome150 => .Some("\"Chromium\";v=\"150.0.0.0\", \"Google Chrome\";v=\"150.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome152 => .Some("\"Chromium\";v=\"152.0.0.0\", \"Google Chrome\";v=\"152.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Chrome154 => .Some("\"Chromium\";v=\"154.0.0.0\", \"Google Chrome\";v=\"154.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Brave146 => .Some("\"Chromium\";v=\"146.0.0.0\", \"Brave\";v=\"146.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Opera89 => .Some("\"Chromium\";v=\"103.0.0.0\", \"Opera\";v=\"89.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Opera90 => .Some("\"Chromium\";v=\"104.0.0.0\", \"Opera\";v=\"90.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
+        .Opera91 => .Some("\"Chromium\";v=\"105.0.0.0\", \"Opera\";v=\"91.0.0.0\", \"Not?A_Brand\";v=\"99.0.0.0\"")
         _ => .None
     }
 }
@@ -266,9 +304,21 @@ pub fn adapt_parsed_for_target(base: ParsedCurl, target: MatrixTarget, adapt_ua:
             }
         }
         copy.header_order = filtered_order
-    } else if target_ch is .Some(ch_val) {
-        if has_header_name_ci(copy.headers, "sec-ch-ua") {
-            push_header(mut copy, "sec-ch-ua", ch_val)
+    } else {
+        if target_ch is .Some(ch_val) {
+            if has_header_name_ci(copy.headers, "sec-ch-ua") {
+                push_header(mut copy, "sec-ch-ua", ch_val)
+            }
+        }
+        if default_sec_ch_ua_full_version_for_profile(target.profile) is .Some(fv) {
+            if has_header_name_ci(copy.headers, "sec-ch-ua-full-version") {
+                push_header(mut copy, "sec-ch-ua-full-version", fv)
+            }
+        }
+        if default_sec_ch_ua_full_version_list_for_profile(target.profile) is .Some(fvl) {
+            if has_header_name_ci(copy.headers, "sec-ch-ua-full-version-list") {
+                push_header(mut copy, "sec-ch-ua-full-version-list", fvl)
+            }
         }
     }
 
@@ -304,7 +354,70 @@ priv fn is_waf_or_cdn_header(lower_name: str) -> bool {
         || lower_name.starts_with("x-edge-")
 }
 
-/// Extracts WAF/CDN diagnostic headers and detects explicit challenge indicators.
+/// Scans the leading prefix (up to 16 KiB) of a response body for headerless WAF/bot challenges.
+priv fn detect_body_waf_challenge(resp: tls_client.Response) -> Option<str> {
+    let raw = resp.as_bytes()
+    if raw.len == 0 {
+        return .None
+    }
+    let cap: u64 = if raw.len > 16384 { 16384 } else { raw.len }
+    let sample = std.text.from_utf8_lossy(raw[0..cap])
+    let low = ascii_lower(sample)
+
+    if low.contains("_cf_chl_opt")
+        || low.contains("/cdn-cgi/challenge-platform")
+        || low.contains("cf-browser-verification")
+        || (low.contains("just a moment...") && (resp.status >= 400 || low.contains("challenges.cloudflare.com")))
+    {
+        return .Some("body:cloudflare-challenge")
+    }
+    if low.contains("_incapsula_resource") || (resp.status >= 400 && low.contains("incapsula incident id")) {
+        return .Some("body:imperva-incapsula")
+    }
+    if low.contains("captcha.awswaf.com") || low.contains("awswafcookiedomainlist") || (low.contains("awswaf") && low.contains("challenge.js")) {
+        return .Some("body:aws-waf-captcha")
+    }
+    if low.contains("geo.captcha-delivery.com") || (resp.status >= 400 && low.contains("datadome") && low.contains("captcha")) {
+        return .Some("body:datadome-captcha")
+    }
+    if low.contains("px-captcha") || (resp.status >= 400 && low.contains("perimeterx") && low.contains("blocked")) {
+        return .Some("body:perimeterx-captcha")
+    }
+    if resp.status >= 400 && low.contains("access denied") && low.contains("reference #") {
+        return .Some("body:akamai-access-denied")
+    }
+    if low.contains("_abck") && (low.contains("bm-verify") || resp.status >= 400) {
+        return .Some("body:akamai-bot-manager")
+    }
+    .None
+}
+
+/// Inspects `Set-Cookie` cookie names (never values) for known WAF bot-management cookies.
+priv fn detect_waf_cookie_signal(vals: Vec<str>, mut waf: Map<str, str>) {
+    let markers: Vec<str> = []
+    for i in 0..vals.len() {
+        let name_part = match split_once(vals[i], '=') {
+            .Some((k, _)) => ascii_lower(trim_ascii(k))
+            .None => ""
+        }
+        if name_part == "_abck"
+            || name_part == "bm_sz"
+            || name_part == "ak_bmsc"
+            || name_part == "cf_clearance"
+            || name_part == "__cf_bm"
+            || name_part == "datadome"
+            || name_part.starts_with("incap_ses_")
+            || name_part.starts_with("visid_incap_")
+        {
+            markers.push(move name_part)
+        }
+    }
+    if !markers.is_empty() {
+        waf.insert("waf-cookies", std.text.join(markers, ", "))
+    }
+}
+
+/// Extracts WAF/CDN diagnostic headers, safe cookie-name signals, and headerless body challenges.
 pub fn extract_waf_signals(resp: tls_client.Response, req_url: str) -> (Map<str, str>, Option<str>, Option<str>) {
     let waf: Map<str, str> = Map.new()
     let challenge: Option<str> = .None
@@ -312,7 +425,9 @@ pub fn extract_waf_signals(resp: tls_client.Response, req_url: str) -> (Map<str,
 
     resp.headers.for_each { k, vals =>
         let low = ascii_lower(k)
-        if !is_sensitive_header(low) && is_waf_or_cdn_header(low) && !vals.is_empty() {
+        if low == "set-cookie" && !vals.is_empty() {
+            detect_waf_cookie_signal(vals, mut waf)
+        } else if !is_sensitive_header(low) && is_waf_or_cdn_header(low) && !vals.is_empty() {
             let joined = std.text.join(vals, ", ")
             let safe_val = if low == "location" {
                 let r = tls_client.redact_proxy_url(joined)
@@ -350,6 +465,10 @@ pub fn extract_waf_signals(resp: tls_client.Response, req_url: str) -> (Map<str,
                 challenge = .Some("redirect:${loc}")
             }
         }
+    }
+
+    if challenge is .None {
+        challenge = detect_body_waf_challenge(resp)
     }
 
     (waf, challenge, redirect_target)
