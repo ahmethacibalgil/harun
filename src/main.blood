@@ -1,7 +1,7 @@
 /// CLI entry point for `harun`: replay DevTools "Copy as cURL" with real browser TLS fingerprints.
 namespace harun
 
-priv const VERSION: str = "0.3.0"
+priv const VERSION: str = "0.3.1"
 
 pub enum CliAction {
     Help,
@@ -143,6 +143,11 @@ priv fn args_want_json(args: Vec<str>) -> bool {
     false
 }
 
+/// Single-quotes `arg` so `tokenize_curl` reads it back as exactly one token.
+priv fn shell_quote(arg: str) -> str {
+    "'${std.text.join(arg.split("'"), "'\\''")}'"
+}
+
 /// Parses `harun` CLI arguments strictly, rejecting unknown flags and overflowed numbers.
 pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
     let opts = RunOptions.default()
@@ -229,7 +234,9 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction fails { ParseError } {
     } else if positional_parts.len() == 1 {
         .Some(positional_parts[0].clone())
     } else {
-        .Some(std.text.join(positional_parts, " "))
+        // The shell already split these arguments; re-quote them so spaces and quotes survive parsing.
+        let quoted: Vec<str> = [shell_quote(part) for part in positional_parts]
+        .Some(std.text.join(quoted, " "))
     }
 
     if file_path is .Some(_) && positional_curl is .Some(_) {

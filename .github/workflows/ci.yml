@@ -7,7 +7,7 @@ on:
 
 env:
   BLOOD_VERSION: "0.0.23"
-  TLS_CLIENT_REF: "ed91fcb4346d24dc4a51eec0ee05539d66e1b755"
+  TLS_CLIENT_REF: "e65302d6b4314325495b183b2de4ad544d2e8ff6"
 
 jobs:
   test:

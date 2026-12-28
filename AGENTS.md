@@ -8,9 +8,9 @@ Use `harun` when a user pastes a browser DevTools **"Copy as cURL"** command (or
   curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/harun/main/install.sh
   sh install.sh
   ```
-- **From source** (Blood `v0.0.23` + `libtls-client` via `blood-tls-client` `v0.2.1`):
+- **From source** (Blood `v0.0.23` + `libtls-client` via `blood-tls-client` `v0.2.2`):
   ```sh
-  curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.1/native/fetch_or_build.sh
+  curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.2/native/fetch_or_build.sh
   chmod +x fetch_or_build.sh
   ./fetch_or_build.sh --install
   blood pkg fetch
@@ -77,7 +77,7 @@ harun https://example.com --spoof-check --expect-block any --json
 harun https://example.com --profiles default --json --out baseline.json
 harun https://example.com --compare baseline.json --strict-protocol --json
 
-# Multipart form upload via blood-tls-client v0.2.1 MultipartPart
+# Multipart form upload via blood-tls-client v0.2.2 MultipartPart
 harun --json -- curl 'https://httpbin.org/post' -F 'field=val' -F 'file=@/tmp/sample.png;type=image/png'
 ```
 

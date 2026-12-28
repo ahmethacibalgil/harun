@@ -1,6 +1,6 @@
 # harun
 
-Replay browser DevTools **"Copy as cURL"** commands or direct URLs with matching browser TLS, JA3/JA4, HTTP/2, and HTTP/3 fingerprints, WAF spoof checks, and baseline drift audits, powered by [blood-tls-client](https://github.com/ahmethacibalgil/blood-tls-client) (`v0.2.1`).
+Replay browser DevTools **"Copy as cURL"** commands or direct URLs with matching browser TLS, JA3/JA4, HTTP/2, and HTTP/3 fingerprints, WAF spoof checks, and baseline drift audits, powered by [blood-tls-client](https://github.com/ahmethacibalgil/blood-tls-client) (`v0.2.2`).
 
 [![CI](https://github.com/ahmethacibalgil/harun/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmethacibalgil/harun/actions/workflows/ci.yml)
 ![Blood v0.0.23](https://img.shields.io/badge/Blood-v0.0.23-991b1b)
@@ -39,14 +39,14 @@ curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/harun/main/install
 sh install.sh
 ```
 
-`install.sh` downloads the matching release archive and `SHA256SUMS.txt` from GitHub Releases, verifies the SHA-256 checksum, bundles `libtls-client`, and installs `harun` into `~/.local/bin/harun`. Pin a specific version with `HARUN_VERSION=v0.3.0 sh install.sh`.
+`install.sh` downloads the matching release archive and `SHA256SUMS.txt` from GitHub Releases, verifies the SHA-256 checksum, bundles `libtls-client`, and installs `harun` into `~/.local/bin/harun`. Pin a specific version with `HARUN_VERSION=v0.3.1 sh install.sh`.
 
 ### Option 2: Build from source
 
 Requires Blood compiler `v0.0.23` (`blood --version`) and `libtls-client`:
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.1/native/fetch_or_build.sh
+curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.2/native/fetch_or_build.sh
 chmod +x fetch_or_build.sh
 ./fetch_or_build.sh --install
 
@@ -236,7 +236,7 @@ See [examples/README.md](examples/README.md) for ready-to-run `.curl` fixtures:
 | `23` | Matrix policy violation (`--expect-consistent` or `--expect-block`) |
 
 ## Notes
-- Built on `tls_client` (`core`) and `tls_client.native` (`native`, `allow_ffi: true`) from `blood-tls-client` `v0.2.1`.
+- Built on `tls_client` (`core`) and `tls_client.native` (`native`, `allow_ffi: true`) from `blood-tls-client` `v0.2.2`.
 - Unit tests use `tls_client.Transport.Fixed`, `std.sys.MemFs`, `std.sys.Clock.Fixed`, and `std.sys.Random.Fixed` with zero network or disk side effects (`blood check && blood lint && blood test`).
 - Supports POSIX/bash **"Copy as cURL"** (including `-F` / `--form` multipart uploads) as well as direct `http://`/`https://` URLs. Windows `cmd` (`^` escapes) and `.har` multi-request session replay are planned for `v0.4`.
 - On hosts where Go's runtime and Blood's crash-trace signal handler conflict, run with `BLOOD_BACKTRACE=0`.

@@ -127,7 +127,7 @@ test "parse_cli_args handles overrides, --fail, --raw, --, timeout overflow, and
         "--raw",
         "--timeout-ms", "5000",
         "--",
-        "curl", "'https://example.com'",
+        "curl", "https://example.com",
     ])?
     match action {
         .Run { options, file_path, positional_curl } => {
@@ -139,7 +139,11 @@ test "parse_cli_args handles overrides, --fail, --raw, --, timeout overflow, and
             assert options.raw_bytes
             assert options.timeout_ms == 5000
             assert file_path is .None
-            assert positional_curl == .Some("curl 'https://example.com'")
+            let .Some(raw) = positional_curl else {
+                assert false
+                return
+            }
+            assert parse_curl(raw)?.url == "https://example.com"
         }
         _ => assert false
     }
@@ -617,5 +621,31 @@ test "v0.3.0: --compare baseline diff (bidirectional WAF drift, auto-profiles, U
         assert cmp_txt.contains("\"drifted\":false")
         assert cmp_txt.contains("\"firefox_148\"")
         assert run_matrix_audit("https://example.com/other", mismatch_opts, "") == 2
+    }
+}
+
+test "pre-split arguments after -- keep spaces, quotes, and empty values" {
+    let act = parse_cli_args([
+        "--", "curl", "https://example.com/?a=1&b=2",
+        "-H", "Authorization: Bearer abc",
+        "-H", "X-Name: it's a \"b\" \\ $$c",
+        "--data-raw", "{\"k\": \"v w\"}\nline2",
+    ])?
+    match act {
+        .Run { positional_curl: .Some(raw), .. } => {
+            let parsed = parse_curl(raw)?
+            assert parsed.url == "https://example.com/?a=1&b=2"
+            assert parsed.headers.len() == 2
+            assert parsed.headers[0].1 == "Bearer abc"
+            assert parsed.headers[1].1 == "it's a \"b\" \\ $$c"
+            assert parsed.body == .Some("{\"k\": \"v w\"}\nline2")
+        }
+        _ => assert false
+    }
+
+    let empty = parse_cli_args(["--", "curl", "https://example.com", "-d", ""])?
+    match empty {
+        .Run { positional_curl: .Some(raw), .. } => assert parse_curl(raw)?.body == .Some("")
+        _ => assert false
     }
 }
