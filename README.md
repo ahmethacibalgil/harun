@@ -3,7 +3,7 @@
 Replay browser DevTools **"Copy as cURL"** commands or direct URLs with matching browser TLS, JA3/JA4, HTTP/2, and HTTP/3 fingerprints, WAF spoof checks, and baseline drift audits, powered by [blood-tls-client](https://github.com/ahmethacibalgil/blood-tls-client) (`v0.2.2`).
 
 [![CI](https://github.com/ahmethacibalgil/harun/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmethacibalgil/harun/actions/workflows/ci.yml)
-![Blood v0.0.23](https://img.shields.io/badge/Blood-v0.0.23-991b1b)
+![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-991b1b)
 ![License: MIT](https://img.shields.io/badge/license-MIT-15803d)
 
 ---
@@ -43,7 +43,7 @@ sh install.sh
 
 ### Option 2: Build from source
 
-Requires Blood compiler `v0.0.23` (`blood --version`) and `libtls-client`:
+Requires Blood compiler `v0.0.25` (`blood --version`) and `libtls-client`:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.2/native/fetch_or_build.sh

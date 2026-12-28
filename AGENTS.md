@@ -8,7 +8,7 @@ Use `harun` when a user pastes a browser DevTools **"Copy as cURL"** command (or
   curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/harun/main/install.sh
   sh install.sh
   ```
-- **From source** (Blood `v0.0.23` + `libtls-client` via `blood-tls-client` `v0.2.2`):
+- **From source** (Blood `v0.0.25` + `libtls-client` via `blood-tls-client` `v0.2.2`):
   ```sh
   curl -fsSLO https://raw.githubusercontent.com/ahmethacibalgil/blood-tls-client/v0.2.2/native/fetch_or_build.sh
   chmod +x fetch_or_build.sh
