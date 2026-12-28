@@ -24,7 +24,7 @@ detect_host() {
       LIB_NAME="libtls-client.so"
       ;;
     *)
-      echo "error: no prebuilt harun binary for ${os} ${arch} (build from source with Blood v0.0.25)" >&2
+      echo "error: no prebuilt harun binary for ${os} ${arch} (build from source with Blood v0.0.26)" >&2
       exit 1
       ;;
   esac

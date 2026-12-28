@@ -3,20 +3,20 @@ Lock {
     LockedDep {
       name: "tls_client"
       url: "https://github.com/ahmethacibalgil/blood-tls-client.git"
-      version: "0.2.2"
-      ref: "refs/tags/v0.2.2"
-      commit: "e65302d6b4314325495b183b2de4ad544d2e8ff6"
-      hash: "blake3:2b9ecaea9618ba4a42c16d3546fd6cf54cddfc82a9d7b2142cb83cf09ee07483"
+      version: "0.2.3"
+      ref: "refs/tags/v0.2.3"
+      commit: "b4251db0bc9b647b07e19eeaa9cc77f5234b89c2"
+      hash: "blake3:c9b3a947eeae94f848c19b63f16f3055c81bb8bdd06db17e305ab9f54e988de7"
       path: "core"
       caps: [.Random]
     }
     LockedDep {
       name: "tls_client.native"
       url: "https://github.com/ahmethacibalgil/blood-tls-client.git"
-      version: "0.2.2"
-      ref: "refs/tags/v0.2.2"
-      commit: "e65302d6b4314325495b183b2de4ad544d2e8ff6"
-      hash: "blake3:72cf11cee612083892b2c6a572c6556bc79c4fcb234a19bbcf637481e584eb93"
+      version: "0.2.3"
+      ref: "refs/tags/v0.2.3"
+      commit: "b4251db0bc9b647b07e19eeaa9cc77f5234b89c2"
+      hash: "blake3:02f0ad9404c4673f29caf7de5eee59fb8c639fc46191f32003fde2020f6340df"
       path: "native"
       deps: ["tls_client"]
       caps: [.Random]

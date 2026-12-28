@@ -6,7 +6,7 @@ on:
   pull_request:
 
 env:
-  BLOOD_VERSION: "0.0.25"
+  BLOOD_VERSION: "0.0.26"
   TLS_CLIENT_REF: "e65302d6b4314325495b183b2de4ad544d2e8ff6"
 
 jobs:

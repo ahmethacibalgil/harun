@@ -1,7 +1,7 @@
 /// CLI entry point for `harun`: replay DevTools "Copy as cURL" with real browser TLS fingerprints.
 namespace harun
 
-priv const VERSION: str = "0.3.1"
+priv const VERSION: str = "0.3.2"
 
 pub enum CliAction {
     Help,
