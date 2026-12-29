@@ -1,5 +1,7 @@
 # harun
 
+[![BloodPkg](https://bloodpkg.org/badge/ahmethacibalgil/harun.svg)](https://bloodpkg.org/pkg/ahmethacibalgil/harun/)
+
 Replay browser DevTools **"Copy as cURL"** commands or direct URLs with matching browser TLS, JA3/JA4, HTTP/2, and HTTP/3 fingerprints, WAF spoof checks, and baseline drift audits, powered by [blood-tls-client](https://github.com/ahmethacibalgil/blood-tls-client) (`v0.2.3`).
 
 [![CI](https://github.com/ahmethacibalgil/harun/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmethacibalgil/harun/actions/workflows/ci.yml)
