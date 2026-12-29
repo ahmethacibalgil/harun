@@ -16,6 +16,18 @@ You open Chrome/Firefox/Safari DevTools, right-click a request, choose **Copy as
 
 ---
 
+## Authorized use
+
+`harun` is for testing sites and APIs that you own or have permission to test: debugging your own requests, and checking whether your WAF treats real and fake browsers as you expect.
+
+- It does not solve CAPTCHAs or JavaScript challenges. It only reports that it saw one.
+- It can pass a block that looks only at the client fingerprint, so do not use it to get around access controls on other people's sites.
+- A copied request can contain your live session. Start with `--dry-run`, which sends nothing, and be careful with `POST`, `PUT`, `PATCH` and `DELETE`.
+- `harun` does not limit which hosts you call, and there is no delay between matrix requests by default. Use `--delay-ms` on shared or production systems.
+- The example files only call the public test services `httpbin.org` and `tls.peet.ws`, with made-up credentials.
+
+---
+
 ## Quick setup with an AI agent
 
 Paste this into Claude Code, Codex, Cursor, or Antigravity:
